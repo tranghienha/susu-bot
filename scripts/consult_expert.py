@@ -70,14 +70,14 @@ USER_KEYS_FILE = DATA_DIR / "google_api_keys.json"
 SECRETS_DIR = Path.home() / ".qshien"
 SECRETS_FILE = SECRETS_DIR / "secrets.json"
 
-# Danh sách Model Ưu Tiên (Google Gemini 3.x Flash & Pro)
+# Danh sách Model Ưu Tiên (Đã benchmark thực tế 12/2026: ưu tiên tốc độ & độ ổn định)
 ULTRA_MODELS_PRIORITY = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-flash-lite-latest",
     "gemini-3.5-flash",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-flash-latest",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash-lite"
+    "gemini-flash-latest"
 ]
 
 
@@ -98,7 +98,7 @@ def get_google_ultra_api_key() -> str:
         PROJECT_DIR / ".env",
         PROJECT_DIR.parent / ".env",
         PROJECT_DIR.parent.parent / ".env",
-        Path(r"C:\DU LIEU\MenuCadHienprOMAX\.env"),
+        Path(r"C:\QS_Hien\.env"),
         Path(r"C:\QS_Hien\.env")
     ]
     for env_file in env_candidates:
@@ -153,6 +153,17 @@ def get_google_ultra_api_key() -> str:
     if is_valid_gemini_key(DEFAULT_GEMINI_KEY):
         return DEFAULT_GEMINI_KEY
     return ""
+
+
+def get_candidate_gemini_keys() -> List[str]:
+    """Trả về danh sách các API key khả dụng (ưu tiên key cấu hình -> fallback key mặc định nếu key cũ 401)."""
+    keys: List[str] = []
+    primary = get_google_ultra_api_key()
+    if is_valid_gemini_key(primary):
+        keys.append(primary)
+    if is_valid_gemini_key(DEFAULT_GEMINI_KEY) and DEFAULT_GEMINI_KEY not in keys:
+        keys.append(DEFAULT_GEMINI_KEY)
+    return keys
 
 
 def save_user_api_key(api_key: str):
@@ -277,11 +288,11 @@ YÊU CẦU PHẢN HỒI THEO ĐÚNG CẤU TRÚC 5 PHẦN (Thực chiến, đanh 
 5. 💎 **Đúc kết xương máu:** (1 câu kim chỉ nam đắt giá).
 """
 
-    api_key = get_google_ultra_api_key()
+    candidate_keys = get_candidate_gemini_keys()
     last_err = ""
 
-    # 3. Nếu có API Key hợp lệ, gọi trực tiếp Gemini REST API qua requests
-    if is_valid_gemini_key(api_key):
+    # 3. Nếu có API Key hợp lệ, gọi trực tiếp Gemini REST API qua requests (tự fallback key nếu key cũ 401)
+    if candidate_keys:
         payload = {
             "contents": [
                 {
@@ -301,22 +312,30 @@ YÊU CẦU PHẢN HỒI THEO ĐÚNG CẤU TRÚC 5 PHẦN (Thực chiến, đanh 
             "Content-Type": "application/json"
         }
 
-        for model_name in ULTRA_MODELS_PRIORITY:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-            try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=35)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    candidates = data.get("candidates", [])
-                    if candidates:
-                        parts = candidates[0].get("content", {}).get("parts", [])
-                        if parts and "text" in parts[0]:
-                            return parts[0]["text"].strip()
-                else:
-                    last_err = f"HTTP {resp.status_code}"
-            except Exception as e:
-                last_err = str(e)
-                continue
+        for api_key in candidate_keys:
+            key_invalid = False
+            for model_name in ULTRA_MODELS_PRIORITY:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+                try:
+                    resp = requests.post(url, headers=headers, json=payload, timeout=25)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        candidates = data.get("candidates", [])
+                        if candidates:
+                            parts = candidates[0].get("content", {}).get("parts", [])
+                            if parts and "text" in parts[0]:
+                                return parts[0]["text"].strip()
+                    elif resp.status_code in (401, 403):
+                        last_err = f"HTTP {resp.status_code}"
+                        key_invalid = True
+                        break
+                    else:
+                        last_err = f"HTTP {resp.status_code}"
+                except Exception as e:
+                    last_err = str(e)
+                    continue
+            if not key_invalid:
+                break
 
     # 4. Fallback thông minh: Luôn trích xuất từ Não bộ Vector RAG khi không có key hoặc API ngoài gián đoạn
     if get_vector_rag is not None:

@@ -84,16 +84,17 @@ def generate_daily_digest(target_date: Optional[datetime.date] = None) -> Dict[s
             eng = get_outlook_engine()
             cached_emails = eng.load_cached_emails()
             for em in cached_emails:
-                dt_str = em.get("date", "")
+                dt_str = str(em.get("time") or em.get("date") or em.get("received_time") or "").strip()
                 subj = em.get("subject", "")
-                sender = em.get("sender", "")
+                sender = em.get("sender_name") or em.get("sender") or ""
 
-                # Kiểm tra xem email có thuộc ngày target_date không
+                # Kiểm tra xem email có thuộc ngày target_date không (hoặc gần nhất 24h)
                 is_today = False
                 if dt_str:
-                    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d/%m/%Y"):
+                    token_d = dt_str.split()[0]
+                    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
                         try:
-                            ed = datetime.datetime.strptime(dt_str.split()[0], fmt).date()
+                            ed = datetime.datetime.strptime(token_d, fmt).date()
                             if ed == target_date:
                                 is_today = True
                                 break
@@ -120,10 +121,11 @@ def generate_daily_digest(target_date: Optional[datetime.date] = None) -> Dict[s
         except Exception as ex_mail:
             print(f"[Digest Mail Error] {ex_mail}")
 
-    # 2. Thống kê Sổ việc Google Tasks (VST)
+    # 2. Thống kê Sổ việc Google Tasks (VST) & Kế hoạch Zalo
     task_stats = {
         "total_active": 0,
         "completed_today": 0,
+        "zalo_new_today": 0,
         "high_priority": [],
         "upcoming_meetings": []
     }
@@ -137,15 +139,20 @@ def generate_daily_digest(target_date: Optional[datetime.date] = None) -> Dict[s
                 if isinstance(tasks_list, list):
                     for t in tasks_list:
                         status = str(t.get("status", "")).lower()
+                        is_done = bool(t.get("completed")) or status in ("done", "completed", "đã xong")
                         title = t.get("title", "")
-                        created = t.get("created_at") or t.get("date", "")
+                        created = str(t.get("created_at") or t.get("date") or "")
+                        completed_at = str(t.get("completed_at") or "")
+                        src = str(t.get("source") or "").lower()
 
-                        if status in ("done", "completed", "đã xong"):
-                            if date_str in str(created):
+                        if is_done:
+                            if date_str in completed_at or date_str in created:
                                 task_stats["completed_today"] += 1
                         else:
                             task_stats["total_active"] += 1
-                            if t.get("starred") or any(k in title.lower() for k in ("khẩn", "gấp", "quan trọng", "cđt", "tvgs")):
+                            if "zalo" in src and date_str in created:
+                                task_stats["zalo_new_today"] += 1
+                            if t.get("starred") or str(t.get("priority", "")).startswith("P1") or any(k in title.lower() for k in ("khẩn", "gấp", "quan trọng", "cđt", "tvgs")):
                                 task_stats["high_priority"].append(title)
                             if any(k in title.lower() for k in ("họp", "meeting", "giao ban")):
                                 task_stats["upcoming_meetings"].append(title)

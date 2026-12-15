@@ -216,86 +216,92 @@ class ZaloBotEngine:
 
         now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
 
-        # 1. KIỂM TRA THÔNG BÁO HỌP & TỰ ĐỘNG TẠO GOOGLE TASK
-        mtg_info = detect_meeting_info(text)
-        if mtg_info:
-            task_id = f"tsk_zalo_{int(time.time())}"
-            task_title = f"[ZALO] {mtg_info['title']}"
-            task_details = (
-                f"🏢 Nguồn: {chat_title} (Zalo)\n"
-                f"👤 Người thông báo: {sender_name}\n"
-                f"📍 Địa điểm: {mtg_info['location']}\n"
-                f"🕒 Lịch hẹn: {mtg_info['time_str']}\n"
-                f"📝 Nội dung thông báo: \"{text[:250]}\"\n"
-                f"🤖 Tự động lên lịch bởi Trợ lý Su Su lúc: {now_str}"
-            )
-
-            new_task = {
-                "id": task_id,
-                "list": "VST",
-                "title": task_title,
-                "details": task_details,
-                "due_date": mtg_info["time_str"],
-                "location": mtg_info["location"],
-                "source": "Zalo",
-                "group": chat_title,
-                "starred": True,
-                "completed": False,
-                "created_at": now_str,
-                "completed_at": ""
-            }
-
-            # Lưu vào user_personal_notes.json
+        # 1. PHÂN TÍCH TIN NHẮN CÔNG VIỆC (8 NHÓM XÂY DỰNG) & TỰ ĐỘNG LÊN KẾ HOẠCH
+        is_command = text.startswith("/")
+        if not is_command:
             try:
-                tasks_data = {"current_list": "VST", "tasks": []}
-                if NOTES_FILE.exists():
-                    with open(NOTES_FILE, "r", encoding="utf-8") as f:
-                        tasks_data = json.load(f)
-                tasks_data.setdefault("tasks", []).insert(0, new_task)
-                with open(NOTES_FILE, "w", encoding="utf-8") as f:
-                    json.dump(tasks_data, f, ensure_ascii=False, indent=2)
-            except Exception as ex_save:
-                print(f"[ZaloBot] Lỗi lưu task: {ex_save}")
+                try:
+                    from qshien.desktop_assistant.work_planner_engine import (
+                        analyze_work_message,
+                        save_plan_to_tasks,
+                        add_to_zalo_inbox,
+                        format_work_plan_telegram,
+                    )
+                except ImportError:
+                    from work_planner_engine import (
+                        analyze_work_message,
+                        save_plan_to_tasks,
+                        add_to_zalo_inbox,
+                        format_work_plan_telegram,
+                    )
 
-            # Gửi cảnh báo & thông báo tức thì sang Telegram cho Kỹ sư Hiền
-            self._notify_telegram_meeting(
-                group_name=chat_title,
-                sender_name=sender_name,
-                mtg_info=mtg_info,
-                raw_text=text
-            )
+                analysis = analyze_work_message(
+                    text=text,
+                    group_name=chat_title,
+                    sender_name=sender_name,
+                    source="Zalo Bot"
+                )
+                if analysis.get("is_work_related"):
+                    auto_saved = bool(analysis.get("auto_plan_recommended"))
+                    if auto_saved:
+                        save_res = save_plan_to_tasks(analysis, sync_gsheet=True)
+                        inbox_res = add_to_zalo_inbox(analysis, status="planned")
+                    else:
+                        save_res = {}
+                        inbox_res = add_to_zalo_inbox(analysis, status="inbox")
 
-            # Phản hồi lại nhóm Zalo xác nhận
-            reply_zalo = (
-                f"🤖 *[TRỢ LÝ SU SU - TỰ ĐỘNG LÊN LỊCH]*\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ Đã ghi nhận thông báo họp từ anh/chị *{sender_name}*!\n"
-                f"🕒 *Thời gian:* {mtg_info['time_str']}\n"
-                f"📍 *Địa điểm:* {mtg_info['location']}\n"
-                f"📋 *Đã tự động lưu vào Google Tasks (Dự án Vietstar)* và thông báo tới Kỹ sư Hiền!"
-            )
-            self.client.send_message(chat_id, reply_zalo)
-            return {"status": "meeting_created", "task_id": task_id}
+                    item_for_tg = inbox_res.get("item") or analysis
+                    if not inbox_res.get("duplicate"):
+                        tg_msg, tg_markup = format_work_plan_telegram(item_for_tg, auto_saved=auto_saved)
+                        self._send_telegram_alert(tg_msg, tg_markup)
 
-        # 2. XỬ LÝ CÁC LỆNH TƯƠNG TÁC (/start, /thammuu, /outlook, /tiendo, /tasks, /tuvi, /help)
+                    if auto_saved:
+                        icon = analysis.get("category_icon", "📋")
+                        reply_zalo = (
+                            f"🤖 *[TRỢ LÝ SU SU - TỰ ĐỘNG LẬP KẾ HOẠCH]*\n"
+                            f"━━━━━━━━━━━━━━━━━━━━\n"
+                            f"{icon} *Phân loại:* {analysis.get('category_label')} ({analysis.get('priority_label')})\n"
+                            f"📌 *Đầu việc:* {analysis.get('clean_title')}\n"
+                            f"🎯 *Phụ trách:* {analysis.get('assignee')} | 🕒 *Hạn:* {analysis.get('due_date')}\n"
+                            f"✅ Đã tự động lưu vào Sổ tay Kế hoạch ({analysis.get('project_list', 'VST')}) & đồng bộ Google Sheets!"
+                        )
+                        self.client.send_message(chat_id, reply_zalo)
+                        return {"status": "work_plan_created", "task_id": (save_res.get("task") or {}).get("id")}
+                    return {"status": "work_inbox_queued", "item_id": item_for_tg.get("id")}
+            except Exception as ex_wp:
+                print(f"[ZaloBot WorkPlanner Error] {ex_wp}")
+
+        # 2. XỬ LÝ CÁC LỆNH TƯƠNG TÁC (/start, /kehoach, /thammuu, /outlook, /tiendo, /tasks, /tuvi, /help)
         t_low = text.lower()
         if t_low.startswith("/start") or t_low.startswith("/help") or t_low == "bot" or t_low == "@bot":
             msg = (
-                "🌸 *TRỢ LÝ AI SU SU - QUẢN LÝ DỰ ÁN VIETSTAR (344 TỶ)*\n"
+                "🌸 *TRỢ LÝ AI SU SU 2.0 - QUẢN LÝ DỰ ÁN VIETSTAR (344 TỶ)*\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                "Xin chào các anh/chị! Em là Su Su, trợ lý AI đồng hành cùng Kỹ sư Hiền.\n\n"
+                "Xin chào các anh/chị! Em là Su Su, trợ lý lập kế hoạch & điều phối đồng hành cùng Kỹ sư Hiền.\n\n"
                 "💡 *Các lệnh tra cứu nhanh:*\n"
+                "• `/kehoach` (hoặc `/plan`) : Bảng Kế hoạch công việc theo mức độ ưu tiên\n"
                 "• `/thammuu` : Bản tin Tham mưu Chiến lược GĐDA hôm nay\n"
                 "• `/outlook` : Báo cáo tình báo thư từ Outlook & Hồ sơ đệ trình\n"
                 "• `/rfi` : Tình trạng các văn bản làm rõ kỹ thuật (RFI-001, RFI-002...)\n"
-                "• `/tiendo` : Cập nhật tiến độ thi công & mốc đường găng\n"
                 "• `/tasks` : Danh sách việc cần làm (Google Tasks VST)\n"
-                "• `/task <nội dung>` : Thêm nhanh công việc vào Sổ tay\n"
+                "• `/task <nội dung>` : Thêm nhanh công việc vào Kế hoạch & đồng bộ Sheet\n"
                 "• `/tuvi` : Tra cứu Lịch Vạn Niên & Nhịp Tử Vi công trường\n\n"
-                "📌 *Tự động thông minh:* Khi có thông báo lịch họp, em sẽ tự động tạo việc lên Google Tasks và báo ngay tới Kỹ sư Hiền!"
+                "📌 *Tự động thông minh:* Em tự nhận diện 8 nhóm tin nhắn công việc (Họp, Giao việc, Nghiệm thu, RFI/Hồ sơ, Vật tư, Thanh toán, Sự cố, Tiến độ) để lên kế hoạch và đồng bộ Google Sheets + Telegram!"
             )
             self.client.send_message(chat_id, msg)
             return {"status": "command_handled", "command": "/help"}
+
+        if t_low.startswith("/kehoach") or t_low.startswith("/plan"):
+            try:
+                try:
+                    from qshien.desktop_assistant.work_planner_engine import format_daily_work_plan_markdown
+                except ImportError:
+                    from work_planner_engine import format_daily_work_plan_markdown
+                msg = format_daily_work_plan_markdown()
+            except Exception as e:
+                msg = f"⚠️ Lỗi tải bảng kế hoạch: {e}"
+            self.client.send_message(chat_id, msg)
+            return {"status": "command_handled", "command": "/kehoach"}
 
         if t_low.startswith("/thammuu"):
             try:
@@ -383,26 +389,24 @@ class ZaloBotEngine:
         if t_low.startswith("/task "):
             content = text.split(" ", 1)[1].strip()
             if content:
-                new_task = {
-                    "id": f"tsk_zalo_{int(time.time())}",
-                    "list": "VST",
-                    "title": content,
-                    "details": f"Ghi chú nhanh từ Zalo của {sender_name} lúc {now_str}",
-                    "due_date": "Hôm nay",
-                    "starred": True,
-                    "completed": False,
-                    "created_at": now_str,
-                    "completed_at": ""
-                }
                 try:
-                    tasks_data = {"current_list": "VST", "tasks": []}
-                    if NOTES_FILE.exists():
-                        with open(NOTES_FILE, "r", encoding="utf-8") as f:
-                            tasks_data = json.load(f)
-                    tasks_data.setdefault("tasks", []).insert(0, new_task)
-                    with open(NOTES_FILE, "w", encoding="utf-8") as f:
-                        json.dump(tasks_data, f, ensure_ascii=False, indent=2)
-                    msg = f"✅ *Đã lưu công việc vào Sổ tay Google Tasks (VST):*\n\n📌 *{content}*"
+                    try:
+                        from qshien.desktop_assistant.work_planner_engine import analyze_work_message, save_plan_to_tasks
+                    except ImportError:
+                        from work_planner_engine import analyze_work_message, save_plan_to_tasks
+                    parsed = analyze_work_message(content, group_name=chat_title, sender_name=sender_name, source="Zalo Bot")
+                    item = {
+                        **parsed,
+                        "is_work_related": True,
+                        "title": parsed.get("title") or content,
+                        "clean_title": content,
+                        "raw_text": content,
+                        "group": chat_title,
+                        "sender": sender_name,
+                        "source": "Zalo Bot"
+                    }
+                    save_plan_to_tasks(item, sync_gsheet=True)
+                    msg = f"✅ *Đã lưu công việc vào Kế hoạch Su Su & đồng bộ Google Sheets:*\n\n📌 *{content}*\n🕒 Hạn: `{item.get('due_date', 'Hôm nay')}`"
                 except Exception as e:
                     msg = f"⚠️ Lỗi lưu công việc: {e}"
                 self.client.send_message(chat_id, msg)
@@ -427,6 +431,24 @@ class ZaloBotEngine:
                     pass
 
         return {"status": "processed_no_reply"}
+
+    def _send_telegram_alert(self, msg_text: str, markup: Optional[Dict[str, Any]] = None):
+        """Gửi thẻ tương tác từ Zalo sang Telegram cá nhân của Kỹ sư Hiền."""
+        try:
+            try:
+                from qshien.desktop_assistant.telegram_bot import TelegramClient, load_telegram_config
+            except ImportError:
+                from telegram_bot import TelegramClient, load_telegram_config
+            cfg = load_telegram_config()
+            tok = cfg.get("bot_token", "")
+            target_ids = set(cfg.get("allowed_chat_ids", []))
+            target_ids.add(8249791298)
+            if tok and target_ids:
+                tg_client = TelegramClient(tok)
+                for cid in target_ids:
+                    tg_client.send_message(cid, msg_text, reply_markup=markup)
+        except Exception as e:
+            print(f"[ZaloBot] Lỗi gửi thông báo Telegram: {e}")
 
     def _notify_telegram_meeting(self, group_name: str, sender_name: str, mtg_info: Dict[str, str], raw_text: str):
         """Bắn thông báo họp từ Zalo sang Telegram cho Kỹ sư Hiền."""

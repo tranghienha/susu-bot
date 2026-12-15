@@ -1,0 +1,1269 @@
+# -*- coding: utf-8 -*-
+"""
+work_planner_engine.py - Động Cơ Đọc Tin Nhắn Zalo Công Việc & Lập Kế Hoạch Su Su 2.0
+=====================================================================================
+Chức năng:
+1. Lọc rác tự động (bỏ qua chào hỏi, sticker, 'ok', tán gẫu) và nhận diện 8 nhóm
+   tin nhắn liên quan đến công việc xây dựng (Họp, Giao việc, Nghiệm thu, Hồ sơ RFI/MAS/SDS/MSS,
+   Vật tư, Thanh toán/HĐ, Sự cố/NCR/ATLĐ, Tiến độ/Deadline).
+2. Trích xuất cấu trúc: Dự án (VST / S.I.S HCM / THHP), Tiêu đề, Người phụ trách,
+   Thời hạn chuẩn hóa ngày thật, Mức ưu tiên (P1/P2/P3), Mã hồ sơ & Khu vực.
+3. Phân tích sâu cả chuỗi hội thoại Zalo (15-40 tin) bằng Gemini 3.1 Flash Lite (fallback Rule)
+   để gom thành Bảng Kế Hoạch Hành Động (Action Plan) không trùng lặp.
+4. Lưu trữ an toàn vào user_personal_notes.json + zalo_work_plans.json và tự động
+   đồng bộ hai chiều lên Google Sheets Webhook (không bao giờ mất dữ liệu khi Cloud restart).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import json
+import time
+import hashlib
+import datetime
+import threading
+import urllib.request
+from pathlib import Path
+from typing import Dict, Any, List, Optional, Tuple
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+CURRENT_DIR = Path(__file__).resolve().parent
+_IO_LOCK = threading.Lock()
+
+# Default Google Sheets Webhook đã cấu hình trong user_personal_notes.json (dùng làm fallback trên Cloud)
+DEFAULT_GSHEET_WEBHOOK = os.environ.get(
+    "QSH_GSHEET_WEBHOOK_URL",
+    "https://script.google.com/macros/s/AKfycbznAA_O1Yz0e_wv7bnUbeTwDjCKAm4pGbXf_htPRyZTwF3FUPzkUcXRHCJawlQ6Ew3s/exec"
+)
+
+# Danh mục 8 nhóm công việc xây dựng
+WORK_CATEGORIES: Dict[str, Dict[str, Any]] = {
+    "HOP": {
+        "label": "Lịch họp / Giao ban",
+        "icon": "📅",
+        "color": "#7c3aed",
+        "base_score": 45,
+        "keywords": [
+            "mời họp", "moi hop", "lịch họp", "lich hop", "thông báo họp", "thong bao hop",
+            "cuộc họp", "cuoc hop", "họp giao ban", "hop giao ban", "họp kỹ thuật", "hop ky thuat",
+            "họp 3 bên", "hop 3 ben", "họp ba bên", "họp khẩn", "hop khan", "họp đột xuất",
+            "họp bch", "họp nội bộ", "họp với tvgs", "họp với cđt", "họp với ban qlda",
+            "triệu tập họp", "giao ban tuần", "họp hiện trường", "họp trực tuyến", "link họp",
+            "google meet", "zoom meeting", "ms teams", "họp chốt"
+        ]
+    },
+    "NGHIEM_THU": {
+        "label": "Nghiệm thu / Thi công",
+        "icon": "🏗️",
+        "color": "#0284c7",
+        "base_score": 42,
+        "keywords": [
+            "nghiệm thu", "nghiem thu", "đổ bê tông", "do be tong", "bơm bê tông",
+            "kiểm tra thép", "kiem tra thep", "cốt thép", "cot thep", "cốp pha", "cop pha",
+            "ván khuôn", "van khuon", "chống thấm", "chong tham", "cắt đầu cọc", "cat dau coc",
+            "đào đất", "dao dat", "ép cọc", "ep coc", "mạch ngừng", "mach ngung",
+            "trắc đạc", "trac dac", "lấy mẫu", "nén mẫu", "độ sụt", "thí nghiệm",
+            "bàn giao mặt bằng", "chuyển bước", "đổ lót", "bê tông lót", "đài móng", "vách hầm"
+        ]
+    },
+    "HO_SO": {
+        "label": "Hồ sơ / Đệ trình / RFI",
+        "icon": "📑",
+        "color": "#2563eb",
+        "base_score": 40,
+        "keywords": [
+            "rfi", "rfa", "mas-", "sds-", "mss-", "ots-", "ncr", "submittal",
+            "đệ trình", "de trinh", "trình duyệt", "trinh duyet", "phê duyệt", "phe duyet",
+            "bản vẽ", "ban ve", "shop drawing", "shopdrawing", "bptc", "biện pháp thi công",
+            "công văn", "cong van", "tờ trình", "to trinh", "giải trình", "giai trinh",
+            "biên bản", "bien ban", "bbnt", "bbh", "bblv", "hoàn công", "hoan cong",
+            "co/cq", "cocq", "cấp phối", "cap phoi", "spec", "chỉ dẫn kỹ thuật", "phản hồi tvgs"
+        ]
+    },
+    "GIAO_VIEC": {
+        "label": "Giao việc / Chỉ đạo",
+        "icon": "📋",
+        "color": "#059669",
+        "base_score": 32,
+        "keywords": [
+            "xử lý giúp", "xu ly giup", "kiểm tra giúp", "kiem tra giup", "gửi giúp",
+            "hoàn thiện", "hoan thien", "hoàn thành", "hoan thanh", "cập nhật", "cap nhat",
+            "triển khai", "trien khai", "đôn đốc", "don doc", "phối hợp", "phoi hop",
+            "đề nghị", "de nghi", "yêu cầu", "yeu cau", "nhờ anh", "nhờ em", "vui lòng",
+            "báo cáo lại", "bao cao lai", "làm gấp", "lam gap", "chốt giúp", "chot giup",
+            "rà soát", "ra soat", "chuẩn bị", "chuan bi", "giao cho", "phụ trách", "phu trach",
+            "cần làm", "nhắc việc", "nhớ gửi", "nhớ kiểm tra", "bổ sung hồ sơ", "soạn công văn"
+        ]
+    },
+    "VAT_TU": {
+        "label": "Vật tư / Thiết bị",
+        "icon": "🧱",
+        "color": "#d97706",
+        "base_score": 35,
+        "keywords": [
+            "vật tư", "vat tu", "nhập thép", "giao thép", "đặt thép", "coupler", "hdpe",
+            "băng cản nước", "waterstop", "vữa không co ngót", "grout", "sika", "phụ gia",
+            "cẩu tháp", "cau thap", "xe bơm", "máy đào", "trạm trộn", "bê tông smc",
+            "tasago", "việt hưng", "viet hung", "tgn", "nhập kho", "xuất kho", "cấp hàng",
+            "đặt hàng", "giao hàng", "chứng chỉ vật liệu", "mẫu vật tư", "thiếu vật tư"
+        ]
+    },
+    "TAI_CHINH": {
+        "label": "Thanh toán / HĐ / Claim",
+        "icon": "💰",
+        "color": "#0d9488",
+        "base_score": 40,
+        "keywords": [
+            "thanh toán", "thanh toan", "tạm ứng", "tam ung", "quyết toán", "quyet toan",
+            "ipc", "hstt", "bảo lãnh", "bao lanh", "phát sinh", "phat sinh", "claim", "eot",
+            "hợp đồng", "hop dong", "phụ lục", "phu luc", "báo giá", "bao gia", "chào giá",
+            "khối lượng", "khoi luong", "boq", "dự toán", "du toan", "thầu phụ", "thau phu",
+            "tổ đội", "to doi", "giao khoán", "hóa đơn", "hoa don", "dòng tiền", "chi phí"
+        ]
+    },
+    "SU_CO": {
+        "label": "Sự cố / Rủi ro / ATLĐ",
+        "icon": "🚨",
+        "color": "#dc2626",
+        "base_score": 48,
+        "keywords": [
+            "sự cố", "su co", "defect", "khiếm khuyết", "rỗ bê tông", "nứt", "thấm nước",
+            "sai lệch", "lệch trục", "tạm dừng", "dừng thi công", "trễ tiến độ", "chậm tiến độ",
+            "nghẽn", "vướng mắc", "vuong mac", "phạt hợp đồng", "cảnh báo", "khẩn cấp",
+            "an toàn lao động", "atlđ", "atld", "hse", "pccc", "vi phạm an toàn", "mưa bão",
+            "ngập nước", "sạt lở", "lún", "chuyển vị", "hư hỏng"
+        ]
+    },
+    "TIEN_DO": {
+        "label": "Tiến độ / Kế hoạch",
+        "icon": "⏰",
+        "color": "#ea580c",
+        "base_score": 35,
+        "keywords": [
+            "tiến độ", "tien do", "kế hoạch", "ke hoach", "deadline", "hạn chót", "han chot",
+            "trước ngày", "truoc ngay", "mốc tiến độ", "đường găng", "cam kết tiến độ",
+            "cuốn chiếu", "kế hoạch tuần", "lịch thi công", "kịp tiến độ", "chậm mất"
+        ]
+    }
+}
+
+# Các mẫu tin nhắn rác / xã giao tuyệt đối không tạo việc
+NOISE_EXACT_PATTERNS = [
+    r"^(ok+|oke+|oki+|okay|okie|ok anh|ok em|ok chị|ok bạn|ok sếp|ok nha|ok nhé|ok ạ|ok rồi|ok luôn)$",
+    r"^(dạ|da|vâng|vang|dạ vâng|dạ anh|dạ em|dạ rồi|dạ rõ|dạ ok|vâng ạ|rõ ạ|đã rõ|đã nhận|received|noted)$",
+    r"^(cảm ơn|cam on|cám ơn|thanks|thank you|tks|ty|cảm ơn anh|cảm ơn em|cảm ơn sếp|cảm ơn mọi người)[!\.\s]*$",
+    r"^(chào|hi|hello|alo|chào anh|chào em|chào cả nhà|chào buổi sáng|good morning|chúc ngủ ngon)[!\.\s]*$",
+    r"^(\[?sticker\]?|\[?nhãn dán\]?|🏷️\s*\[nhãn dán biểu cảm\]|👍+|👌+|🙏+|❤️+|😂+|🤣+|👏+)$",
+    r"^(hihi|haha|hehe|kk+|huhu|\.+|\?+|!+)$"
+]
+
+# Từ khóa nhận diện dự án (đồng bộ theo chuẩn gom_file_zalo_drive.py)
+PROJECT_DETECT_RULES = [
+    ("VST", ["vst", "vietstar", "việt star", "thnmc", "hố rác", "ho rac", "lò đốt", "lo dot", "hố xỉ", "hố rỉ", "sanfeng", "fqm", "vncc", "vcc", "novacons", "nvc", "smc", "tasago", "việt hưng", "zone 1", "zone 2", "zone 3", "bch"]),
+    ("S.I.S HCM", ["sis", "s.i.s", "đức tài", "duc tai", "1c26tii"]),
+    ("THHP", ["thhp", "hòa phát", "hoa phat", "hiệp phước", "hiep phuoc"]),
+]
+
+URGENT_KEYWORDS = [
+    "gấp", "khẩn", "ngay lập tức", "ngay trong hôm nay", "hôm nay phải", "trễ hạn",
+    "quá hạn", "dừng thi công", "sự cố", "phạt", "ncr", "khẩn cấp", "ưu tiên số 1",
+    "@mr", "@hien", "@hiền", "anh hiền", "a hiền", "sếp hiền", "gđda"
+]
+
+DOC_CODE_REGEX = re.compile(
+    r"\b(?:VST\.[A-Z0-9\.\-_]+|(?:RFI|RFA|MAS|SDS|MSS|OTS|NCR|CV|BBH|BBNT|BBLV|IPC|SI)[\-\.\s]?\d{2,4}(?:\.R\d{1,2})?)\b",
+    re.IGNORECASE
+)
+
+
+def _find_data_dir() -> Path:
+    """Định vị thư mục Data linh hoạt cho cả Windows Desktop và Render Cloud."""
+    candidates = [
+        Path(r"C:\QS_Hien\Data"),
+        CURRENT_DIR / "Data",
+        CURRENT_DIR.parent / "Data",
+        CURRENT_DIR.parent.parent / "Data",
+        CURRENT_DIR.parent.parent.parent / "Data",
+        Path("/app/Data"),
+        Path("/app"),
+        CURRENT_DIR,
+    ]
+    for c in candidates:
+        if c.is_dir() and (c / "user_personal_notes.json").exists():
+            return c
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return CURRENT_DIR
+
+
+def get_notes_file() -> Path:
+    return _find_data_dir() / "user_personal_notes.json"
+
+
+def get_zalo_plans_file() -> Path:
+    return _find_data_dir() / "zalo_work_plans.json"
+
+
+def is_noise_message(text: str) -> bool:
+    """Kiểm tra tin nhắn có phải tin tán gẫu/ngắn/rác không liên quan công việc."""
+    if not text:
+        return True
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    low = cleaned.lower()
+
+    if len(cleaned) < 5:
+        return True
+
+    for pat in NOISE_EXACT_PATTERNS:
+        if re.match(pat, low, re.IGNORECASE):
+            return True
+
+    # Tin chỉ là mô tả nhãn dán / cuộc gọi nhỡ không kèm nội dung
+    if low.startswith("🏷️") or low.startswith("📞"):
+        return True
+
+    return False
+
+
+def detect_project_list(group_name: str = "", text: str = "") -> str:
+    """Xác định dự án đích (VST, S.I.S HCM, THHP, Việc cần làm của tôi)."""
+    combined = f"{group_name} {text}".lower()
+    for list_name, kws in PROJECT_DETECT_RULES:
+        if any(kw in combined for kw in kws):
+            return list_name
+    return "VST"
+
+
+def extract_doc_codes(text: str) -> List[str]:
+    """Trích xuất mã hồ sơ kỹ thuật (RFI-002, MAS-006, SDS.007.R01, MSS-005...)."""
+    if not text:
+        return []
+    found = DOC_CODE_REGEX.findall(text)
+    unique = []
+    seen = set()
+    for code in found:
+        c_norm = code.strip().upper()
+        if c_norm not in seen:
+            seen.add(c_norm)
+            unique.append(c_norm)
+    return unique[:6]
+
+
+def extract_deadline(text: str, now: Optional[datetime.datetime] = None) -> Tuple[str, str, bool]:
+    """
+    Trích xuất thời hạn chuẩn hóa từ văn bản tiếng Việt.
+    Trả về: (due_display, due_iso_date, has_explicit_time)
+    """
+    if now is None:
+        now = datetime.datetime.now()
+    if not text:
+        return ("Trong tuần", "", False)
+
+    t_low = " ".join(text.split()).lower()
+
+    # 1. Tìm giờ cụ thể (14h, 14h30, 14:30, 8 giờ 30...)
+    hour_str = ""
+    m_hour = re.search(r"\b(\d{1,2})\s*(?:h|:|\s*giờ)\s*(\d{2})?\b", t_low)
+    if m_hour:
+        hh = int(m_hour.group(1))
+        mm = m_hour.group(2) or "00"
+        if 0 <= hh <= 23:
+            hour_str = f"{hh:02d}h{mm}"
+
+    # 2. Tìm ngày cụ thể dd/mm hoặc dd/mm/yyyy hoặc dd-mm
+    target_date: Optional[datetime.date] = None
+    explicit_date_str = ""
+    m_date = re.search(r"(?:ngày|trước|hạn)?\s*\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\b", t_low)
+    if m_date:
+        dd = int(m_date.group(1))
+        mo = int(m_date.group(2))
+        yy_raw = m_date.group(3)
+        yy = int(yy_raw) if yy_raw else now.year
+        if yy < 100:
+            yy += 2000
+        if 1 <= dd <= 31 and 1 <= mo <= 12:
+            try:
+                target_date = datetime.date(yy, mo, dd)
+                explicit_date_str = target_date.strftime("%d/%m/%Y")
+            except ValueError:
+                target_date = None
+
+    # 3. Tìm ngày tương đối (hôm nay, chiều nay, sáng mai, ngày mai, ngày kia, thứ 2..CN)
+    rel_label = ""
+    if target_date is None:
+        if any(k in t_low for k in ("chiều nay", "tối nay", "sáng nay", "hôm nay", "trong ngày", "cuối ngày")):
+            target_date = now.date()
+            if "sáng nay" in t_low:
+                rel_label = "Sáng nay"
+            elif "chiều nay" in t_low:
+                rel_label = "Chiều nay"
+            elif "tối nay" in t_low:
+                rel_label = "Tối nay"
+            else:
+                rel_label = "Hôm nay"
+        elif any(k in t_low for k in ("sáng mai", "chiều mai", "tối mai", "ngày mai", "mai ")):
+            target_date = now.date() + datetime.timedelta(days=1)
+            if "sáng mai" in t_low:
+                rel_label = "Sáng mai"
+            elif "chiều mai" in t_low:
+                rel_label = "Chiều mai"
+            else:
+                rel_label = "Ngày mai"
+        elif any(k in t_low for k in ("ngày kia", "mốt")):
+            target_date = now.date() + datetime.timedelta(days=2)
+            rel_label = "Ngày kia"
+        else:
+            weekday_map = [
+                (["thứ hai", "thứ 2", "t2"], 0, "Thứ 2"),
+                (["thứ ba", "thứ 3", "t3"], 1, "Thứ 3"),
+                (["thứ tư", "thứ 4", "t4"], 2, "Thứ 4"),
+                (["thứ năm", "thứ 5", "t5"], 3, "Thứ 5"),
+                (["thứ sáu", "thứ 6", "t6"], 4, "Thứ 6"),
+                (["thứ bảy", "thứ 7", "t7"], 5, "Thứ 7"),
+                (["chủ nhật", "chu nhat"], 6, "Chủ Nhật"),
+            ]
+            for kws, wd_idx, wd_label in weekday_map:
+                if any(re.search(rf"\b{re.escape(kw)}\b", t_low) for kw in kws):
+                    days_ahead = (wd_idx - now.weekday()) % 7
+                    if days_ahead == 0:
+                        days_ahead = 7
+                    target_date = now.date() + datetime.timedelta(days=days_ahead)
+                    rel_label = wd_label
+                    break
+            if target_date is None and any(k in t_low for k in ("tuần này", "cuối tuần")):
+                days_to_sat = (5 - now.weekday()) % 7
+                target_date = now.date() + datetime.timedelta(days=days_to_sat)
+                rel_label = "Cuối tuần này"
+            elif target_date is None and any(k in t_low for k in ("tuần sau", "tuần tới")):
+                target_date = now.date() + datetime.timedelta(days=7)
+                rel_label = "Tuần tới"
+
+    # Tổng hợp hiển thị đẹp
+    if target_date is not None:
+        iso_str = target_date.strftime("%Y-%m-%d")
+        d_short = target_date.strftime("%d/%m")
+        parts = []
+        if hour_str:
+            parts.append(hour_str)
+        if rel_label:
+            parts.append(f"{rel_label} ({d_short})")
+        elif explicit_date_str:
+            parts.append(explicit_date_str)
+        return (" ".join(parts), iso_str, True)
+
+    if hour_str:
+        return (f"{hour_str} Hôm nay ({now.strftime('%d/%m')})", now.strftime("%Y-%m-%d"), True)
+
+    if any(k in t_low for k in ("gấp", "khẩn", "ngay")):
+        return (f"Gấp - Hôm nay ({now.strftime('%d/%m')})", now.strftime("%Y-%m-%d"), True)
+
+    return ("Hôm nay / Trong tuần", now.strftime("%Y-%m-%d"), False)
+
+
+def extract_assignee(text: str, sender_name: str = "") -> str:
+    """Trích xuất người phụ trách / bộ phận được giao việc."""
+    if not text:
+        return sender_name or "BCH Công trường"
+
+    # 1. Tìm @mention trong Zalo
+    m_at = re.findall(r"@([A-Za-zÀ-ỹ0-9\._\-\s]{2,28})", text)
+    if m_at:
+        cleaned = [x.strip().rstrip(".,;:") for x in m_at if x.strip()]
+        if cleaned:
+            return ", ".join(cleaned[:2])
+
+    # 2. Tìm bộ phận / phòng ban chuyên trách
+    dept_patterns = [
+        (r"phòng\s+(?:qs|khối lượng)", "Phòng QS"),
+        (r"phòng\s+(?:kỹ thuật|shop|bptc)", "Phòng Kỹ thuật / Shop"),
+        (r"phòng\s+bim", "Phòng BIM"),
+        (r"phòng\s+(?:hợp đồng|hđ|đấu thầu)", "Phòng Hợp đồng"),
+        (r"phòng\s+(?:thiết kế|tk)", "Phòng Thiết kế"),
+        (r"phòng\s+(?:vật tư|kho|mua hàng)", "Phòng Vật tư"),
+        (r"\b(?:tvgs|fqm|vcc)\b", "TVGS (FQM/VCC)"),
+        (r"\b(?:cđt|chủ đầu tư|vietstar|vncc)\b", "CĐT / TV QLDA"),
+        (r"\b(?:qa/?qc|qc)\b", "Bộ phận QA/QC"),
+        (r"\b(?:hse|an toàn|atlđ)\b", "Bộ phận ATLĐ/HSE"),
+        (r"\b(?:trắc đạc)\b", "Tổ Trắc đạc"),
+    ]
+    t_low = text.lower()
+    for pat, label in dept_patterns:
+        if re.search(pat, t_low):
+            return label
+
+    # 3. Tìm tên kỹ sư/cán bộ sau 'anh/em/ks/mr/chị'
+    m_person = re.search(
+        r"\b(?:anh|a\.?|em|chị|ks\.?|mr\.?|ms\.?|ông)\s+([A-ZÀ-Ỹ][a-zà-ỹ]+(?:\s+[A-ZÀ-Ỹ][a-zà-ỹ]+)?)",
+        text
+    )
+    if m_person:
+        return m_person.group(0).strip()
+
+    return sender_name or "BCH Công trường"
+
+
+def extract_location(text: str) -> str:
+    """Trích xuất địa điểm / hạng mục / khu vực thi công."""
+    if not text:
+        return ""
+    m_zone = re.search(
+        r"\b(zone\s*\d|phân khu\s*\d|hố rác|hố xỉ|hố rỉ|lò đốt|móng lò đốt|nhà máy chính|đài móng|vách\s*w\d|trục\s*[\(\)0-9A-Za-z\-]+|vp\s*ban\s*qlda|văn phòng\s*bch)\b",
+        text,
+        re.IGNORECASE
+    )
+    if m_zone:
+        return m_zone.group(0).strip()
+    m_loc = re.search(r"(?:tại|ở|khu vực|phòng họp)\s+([^,.\n;\(\)]{3,45})", text, re.IGNORECASE)
+    if m_loc:
+        return m_loc.group(1).strip()
+    return ""
+
+
+def _build_clean_title(text: str, category: str, doc_codes: List[str]) -> str:
+    """Rút gọn nội dung tin nhắn thành tiêu đề công việc rõ ràng, dễ quét."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    best_line = ""
+
+    # Ưu tiên dòng có từ khóa hành động/hồ sơ/họp
+    cat_kws = WORK_CATEGORIES.get(category, {}).get("keywords", [])
+    for line in lines:
+        low = line.lower()
+        if any(k in low for k in cat_kws) or any(c.lower() in low for c in doc_codes):
+            best_line = line
+            break
+    if not best_line and lines:
+        best_line = lines[0]
+
+    # Làm sạch lời chào đầu dòng
+    clean = re.sub(
+        r"^(?:kính gửi[^:,\n]*[:,]?\s*|chào\s+(?:anh|em|mọi người|cả nhà|bch)[^:,\n]*[:,]?\s*|thông báo[:,]?\s*|nhờ\s+|vui lòng\s+|@[^\s]+\s*)",
+        "",
+        best_line,
+        flags=re.IGNORECASE
+    ).strip()
+    clean = re.sub(r"^[-\*\•\d\.\s:]+", "", clean).strip()
+    clean = re.sub(r"\s+", " ", clean)
+
+    if len(clean) < 6:
+        clean = " ".join(text.split())
+
+    if len(clean) > 78:
+        clean = clean[:75].rstrip() + "..."
+
+    # Gắn mã hồ sơ vào đầu nếu tiêu đề chưa có
+    if doc_codes and doc_codes[0].lower() not in clean.lower():
+        prefix = f"[{doc_codes[0]}] "
+        if len(prefix) + len(clean) <= 88:
+            clean = prefix + clean
+
+    return clean
+
+
+def _suggest_steps_by_category(category: str, doc_codes: List[str]) -> List[str]:
+    """Sinh 2-3 bước hành động chuyên ngành xây dựng theo nhóm công việc."""
+    code_hint = f" ({', '.join(doc_codes[:2])})" if doc_codes else ""
+    mapping = {
+        "HOP": [
+            "Xác nhận thành phần tham dự và chuẩn bị số liệu/bản vẽ liên quan trước giờ họp 30 phút.",
+            "Ghi nhận các quyết định chốt trong cuộc họp thành đầu việc (Action Items) và ấn định người chịu trách nhiệm."
+        ],
+        "NGHIEM_THU": [
+            "Kiểm tra nghiệm thu nội bộ (thép, cốp pha, độ sụt, vệ sinh mạch ngừng) trước khi mời TVGS.",
+            "Chụp ảnh lưu vết hiện trường và hoàn thiện biên bản nghiệm thu chuyển bước ngay trong ngày."
+        ],
+        "HO_SO": [
+            f"Rà soát nội dung kỹ thuật và kiểm tra chéo hồ sơ{code_hint} trước khi phát hành/phản hồi.",
+            "Theo dõi mốc thời hạn phản hồi của TVGS/CĐT (Time-bar) để không ảnh hưởng đường găng."
+        ],
+        "VAT_TU": [
+            "Đối chiếu chứng chỉ CO/CQ, khối lượng giao nhận thực tế và cấp phối được duyệt.",
+            "Xác nhận lịch nhập hàng với kho công trường và bố trí mặt bằng tập kết/cẩu tháp."
+        ],
+        "TAI_CHINH": [
+            "Kiểm tra đối chiếu điều khoản Hợp đồng, khối lượng BOQ và hồ sơ chứng từ làm cơ sở pháp lý.",
+            "Cập nhật tiến độ thanh toán/phát sinh vào bảng theo dõi dòng tiền GĐDA."
+        ],
+        "SU_CO": [
+            "Khoanh vùng ngay hiện trường, đánh giá mức độ ảnh hưởng chất lượng/ATLĐ và chụp ảnh hiện trạng.",
+            "Lập phương án khắc phục kỹ thuật gửi TVGS/CĐT và ghi nhận nhật ký để phòng ngừa tranh chấp."
+        ],
+        "TIEN_DO": [
+            "Đối chiếu mốc yêu cầu với Master Schedule để xác định tác động lên đường găng (Critical Path).",
+            "Phân bổ bổ sung nhân lực/thiết bị nếu có nguy cơ chậm mốc cam kết."
+        ]
+    }
+    return mapping.get(category, [
+        "Xác nhận lại phạm vi công việc, người phụ trách và thời hạn hoàn thành rõ ràng.",
+        "Theo dõi kết quả thực hiện và cập nhật trạng thái vào Sổ tay Su Su."
+    ])
+
+
+def analyze_work_message(
+    text: str,
+    group_name: str = "Nhóm Zalo",
+    sender_name: str = "Thành viên",
+    recent_context: str = "",
+    source: str = "Zalo Web"
+) -> Dict[str, Any]:
+    """
+    Phân tích 1 tin nhắn Zalo để xác định xem có liên quan đến công việc không
+    và trích xuất đầy đủ thông tin để lên kế hoạch.
+    """
+    raw_text = (text or "").strip()
+    if is_noise_message(raw_text):
+        return {
+            "is_work_related": False,
+            "work_score": 0,
+            "reason": "Tin nhắn ngắn hoặc tán gẫu/phản hồi không chứa đầu việc."
+        }
+
+    combined_low = f"{group_name} {raw_text}".lower()
+    text_low = raw_text.lower()
+
+    # Chấm điểm từng nhóm công việc
+    cat_scores: Dict[str, int] = {}
+    matched_kws_all: List[str] = []
+
+    for cat_key, cfg in WORK_CATEGORIES.items():
+        hits = [kw for kw in cfg["keywords"] if kw in text_low]
+        if hits:
+            score = cfg["base_score"] + min(25, (len(hits) - 1) * 10)
+            cat_scores[cat_key] = score
+            matched_kws_all.extend(hits[:3])
+
+    doc_codes = extract_doc_codes(raw_text)
+    due_display, due_iso, has_time = extract_deadline(raw_text)
+    location = extract_location(raw_text)
+    assignee = extract_assignee(raw_text, sender_name)
+    project_list = detect_project_list(group_name, raw_text)
+
+    # Xác định nhóm chính
+    if cat_scores:
+        primary_cat = max(cat_scores.items(), key=lambda x: x[1])[0]
+        work_score = cat_scores[primary_cat]
+    else:
+        primary_cat = "GIAO_VIEC"
+        work_score = 0
+
+    # Điểm cộng ngữ cảnh & tính hành động
+    if doc_codes:
+        work_score += 25
+        if primary_cat == "GIAO_VIEC" and not cat_scores:
+            primary_cat = "HO_SO"
+    if has_time:
+        work_score += 18
+    if location:
+        work_score += 10
+
+    is_mention_gdda = any(k in text_low for k in ("@mr", "@hien", "@hiền", "anh hiền", "a hiền", "sếp hiền", "gđda"))
+    is_urgent_kw = any(k in text_low for k in URGENT_KEYWORDS)
+    if is_mention_gdda:
+        work_score += 25
+    elif is_urgent_kw:
+        work_score += 15
+
+    # Điểm cộng nếu nằm trong nhóm dự án công trường
+    is_work_group = any(
+        kw in (group_name or "").lower()
+        for _, kws in PROJECT_DETECT_RULES
+        for kw in kws
+    ) or any(w in (group_name or "").lower() for w in ("dự án", "du an", "công trường", "bch", "kỹ thuật", "qs", "shop", "bim", "hợp đồng", "tvgs"))
+    if is_work_group and work_score > 0:
+        work_score += 12
+
+    work_score = min(100, work_score)
+    is_work_related = work_score >= 35
+
+    if not is_work_related:
+        return {
+            "is_work_related": False,
+            "work_score": work_score,
+            "reason": "Chưa đủ dấu hiệu đầu việc/hành động cần lập kế hoạch."
+        }
+
+    # Xác định mức ưu tiên
+    if is_mention_gdda or primary_cat == "SU_CO" or (is_urgent_kw and (has_time or primary_cat in ("HOP", "NGHIEM_THU", "HO_SO"))):
+        priority = "P1_KHAN"
+        priority_label = "🔴 KHẨN CẤP (P1)"
+        auto_plan_recommended = True
+    elif primary_cat in ("HOP", "NGHIEM_THU", "HO_SO", "TAI_CHINH") or has_time or work_score >= 60:
+        priority = "P2_QUAN_TRONG"
+        priority_label = "🟠 QUAN TRỌNG (P2)"
+        auto_plan_recommended = primary_cat in ("HOP", "NGHIEM_THU")
+    else:
+        priority = "P3_THEO_DOI"
+        priority_label = "🔵 THEO DÕI (P3)"
+        auto_plan_recommended = False
+
+    cat_meta = WORK_CATEGORIES[primary_cat]
+    clean_title = _build_clean_title(raw_text, primary_cat, doc_codes)
+    plan_title = f"[{cat_meta['icon']} {project_list}] {clean_title}"
+
+    # Sinh fingerprint ổn định để chống trùng lặp
+    fp_raw = f"{group_name.lower()}|{primary_cat}|{clean_title[:45].lower()}|{due_iso}"
+    fingerprint = hashlib.md5(fp_raw.encode("utf-8")).hexdigest()[:12]
+
+    now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+    steps = _suggest_steps_by_category(primary_cat, doc_codes)
+
+    return {
+        "is_work_related": True,
+        "work_score": work_score,
+        "fingerprint": fingerprint,
+        "category": primary_cat,
+        "category_label": cat_meta["label"],
+        "category_icon": cat_meta["icon"],
+        "category_color": cat_meta["color"],
+        "priority": priority,
+        "priority_label": priority_label,
+        "auto_plan_recommended": auto_plan_recommended,
+        "is_mention_gdda": is_mention_gdda,
+        "project_list": project_list,
+        "title": plan_title,
+        "clean_title": clean_title,
+        "assignee": assignee,
+        "due_date": due_display,
+        "due_iso": due_iso,
+        "location": location,
+        "doc_codes": doc_codes,
+        "matched_keywords": list(dict.fromkeys(matched_kws_all))[:6],
+        "suggested_steps": steps,
+        "source": source,
+        "group": group_name,
+        "sender": sender_name,
+        "raw_text": raw_text[:600],
+        "recent_context": (recent_context or "")[:450],
+        "detected_at": now_str,
+    }
+
+
+def _call_gemini_json(prompt: str, timeout: int = 18) -> Optional[Dict[str, Any]]:
+    """Gọi nhanh Gemini 3.1 Flash Lite / 3.5 Flash Lite để trích xuất JSON kế hoạch (tự fallback key nếu 401)."""
+    try:
+        try:
+            from consult_expert import get_candidate_gemini_keys, ULTRA_MODELS_PRIORITY
+        except ImportError:
+            from qshien.desktop_assistant.consult_expert import get_candidate_gemini_keys, ULTRA_MODELS_PRIORITY
+    except Exception:
+        return None
+
+    candidate_keys = get_candidate_gemini_keys()
+    if not candidate_keys:
+        return None
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.15,
+            "topP": 0.9,
+            "maxOutputTokens": 2500
+        }
+    }
+
+    models_to_try = list(ULTRA_MODELS_PRIORITY[:3]) if ULTRA_MODELS_PRIORITY else ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    for api_key in candidate_keys:
+        key_invalid = False
+        for model_name in models_to_try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+            try:
+                if requests is not None:
+                    resp = requests.post(url, json=payload, timeout=timeout)
+                    if resp.status_code in (401, 403):
+                        key_invalid = True
+                        break
+                    if resp.status_code != 200:
+                        continue
+                    data = resp.json()
+                else:
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        if r.status != 200:
+                            continue
+                        data = json.loads(r.read().decode("utf-8", errors="replace"))
+
+                cands = data.get("candidates", [])
+                if not cands:
+                    continue
+                parts = cands[0].get("content", {}).get("parts", [])
+                if not parts or "text" not in parts[0]:
+                    continue
+                raw = parts[0]["text"].strip()
+                raw = re.sub(r"^```(?:json)?\s*", "", raw)
+                raw = re.sub(r"\s*```$", "", raw)
+                try:
+                    return json.loads(raw)
+                except Exception:
+                    m = re.search(r"\{[\s\S]*\}", raw)
+                    if m:
+                        return json.loads(m.group(0))
+            except Exception:
+                continue
+        if not key_invalid:
+            break
+    return None
+
+
+def analyze_conversation_thread(
+    group_name: str,
+    messages: List[Dict[str, str]],
+    use_ai: bool = True
+) -> Dict[str, Any]:
+    """
+    Đọc cả chuỗi hội thoại Zalo (15-40 tin nhắn gần nhất) và lập Bảng Kế Hoạch Hành Động.
+    Ưu tiên AI Gemini 3.1 Flash Lite để gom nhiều tin nhắn trao đổi qua lại thành đầu việc gọn gàng;
+    tự động fallback sang Rule Engine nếu offline/timeout.
+    """
+    now = datetime.datetime.now()
+    today_str = now.strftime("%d/%m/%Y (%A)")
+    clean_msgs = []
+    for m in (messages or [])[-40:]:
+        txt = (m.get("text") or "").strip()
+        if not txt or is_noise_message(txt):
+            continue
+        clean_msgs.append({
+            "sender": (m.get("sender") or "Thành viên").strip(),
+            "time": (m.get("time") or "").strip(),
+            "text": txt[:500]
+        })
+
+    if not clean_msgs:
+        return {
+            "ok": True,
+            "group": group_name,
+            "engine": "none",
+            "thread_summary": "Chưa phát hiện tin nhắn công việc nào trong đoạn hội thoại này.",
+            "items": []
+        }
+
+    # Thử dùng AI Gemini gom luồng thảo luận thành Action Plan
+    if use_ai:
+        transcript = "\n".join(
+            f"- [{m['time']}] {m['sender']}: {m['text']}"
+            for m in clean_msgs[-30:]
+        )
+        project_hint = detect_project_list(group_name, transcript)
+        prompt = f"""Bạn là Su Su - Trợ lý Điều phối Dự án Xây dựng cho Giám đốc Dự án (Kỹ sư Hiền).
+Hôm nay là: {today_str}.
+Nhóm Zalo: "{group_name}" (Dự án dự đoán: {project_hint}).
+
+Dưới đây là các tin nhắn gần đây trong nhóm Zalo:
+{transcript}
+
+NHIỆM VỤ:
+Đọc kỹ toàn bộ hội thoại, BỎ QUA tin tán gẫu/chào hỏi/xác nhận rỗng, chỉ trích xuất các ĐẦU VIỆC CÔNG VIỆC CẦN LÊN KẾ HOẠCH (gom các tin trao đổi lặp lại về cùng 1 vấn đề thành 1 đầu việc dứt khoát).
+
+Trả về JSON THUẦN TÚY đúng cấu trúc sau:
+{{
+  "thread_summary": "Tóm tắt ngắn gọn 1-2 câu về các nội dung công việc chính trong đoạn chat",
+  "items": [
+    {{
+      "title": "Tên công việc ngắn gọn, rõ hành động (dưới 75 ký tự)",
+      "category": "HOP | NGHIEM_THU | HO_SO | GIAO_VIEC | VAT_TU | TAI_CHINH | SU_CO | TIEN_DO",
+      "priority": "P1_KHAN | P2_QUAN_TRONG | P3_THEO_DOI",
+      "project_list": "VST | S.I.S HCM | THHP | Việc cần làm của tôi",
+      "assignee": "Người/bộ phận phụ trách",
+      "due_date": "Thời hạn cụ thể (VD: 14h00 16/12/2026 hoặc Hôm nay 15/12)",
+      "location": "Khu vực/hạng mục nếu có",
+      "doc_codes": ["Mã hồ sơ nếu có"],
+      "notes": "Ghi chú chi tiết, căn cứ trao đổi và hành động cần làm"
+    }}
+  ]
+}}
+Chỉ tối đa 8 đầu việc quan trọng nhất. Nếu hoàn toàn không có công việc nào thì trả về "items": []."""
+
+        ai_res = _call_gemini_json(prompt, timeout=16)
+        if ai_res and isinstance(ai_res.get("items"), list):
+            normalized_items = []
+            for idx, it in enumerate(ai_res["items"][:8]):
+                cat = str(it.get("category") or "GIAO_VIEC").upper()
+                if cat not in WORK_CATEGORIES:
+                    cat = "GIAO_VIEC"
+                cat_meta = WORK_CATEGORIES[cat]
+                pri = str(it.get("priority") or "P2_QUAN_TRONG").upper()
+                if pri not in ("P1_KHAN", "P2_QUAN_TRONG", "P3_THEO_DOI"):
+                    pri = "P2_QUAN_TRONG"
+                pri_label = {"P1_KHAN": "🔴 KHẨN CẤP (P1)", "P2_QUAN_TRONG": "🟠 QUAN TRỌNG (P2)", "P3_THEO_DOI": "🔵 THEO DÕI (P3)"}[pri]
+                proj = it.get("project_list") or project_hint
+                clean_t = str(it.get("title") or "").strip()
+                if not clean_t:
+                    continue
+                due_d = str(it.get("due_date") or "Trong tuần").strip()
+                fp = hashlib.md5(f"{group_name}|{cat}|{clean_t[:45]}".lower().encode("utf-8")).hexdigest()[:12]
+                normalized_items.append({
+                    "is_work_related": True,
+                    "work_score": 90 if pri == "P1_KHAN" else (75 if pri == "P2_QUAN_TRONG" else 55),
+                    "fingerprint": fp,
+                    "category": cat,
+                    "category_label": cat_meta["label"],
+                    "category_icon": cat_meta["icon"],
+                    "category_color": cat_meta["color"],
+                    "priority": pri,
+                    "priority_label": pri_label,
+                    "project_list": proj,
+                    "title": f"[{cat_meta['icon']} {proj}] {clean_t}",
+                    "clean_title": clean_t,
+                    "assignee": str(it.get("assignee") or "BCH Công trường"),
+                    "due_date": due_d,
+                    "due_iso": now.strftime("%Y-%m-%d"),
+                    "location": str(it.get("location") or ""),
+                    "doc_codes": it.get("doc_codes") if isinstance(it.get("doc_codes"), list) else [],
+                    "suggested_steps": _suggest_steps_by_category(cat, it.get("doc_codes") or []),
+                    "raw_text": str(it.get("notes") or clean_t),
+                    "group": group_name,
+                    "sender": f"Hội thoại Zalo ({len(clean_msgs)} tin)",
+                    "source": "Zalo AI Thread Scan",
+                    "detected_at": now.strftime("%d/%m/%Y %H:%M")
+                })
+
+            return {
+                "ok": True,
+                "group": group_name,
+                "engine": "gemini-ai",
+                "scanned_messages": len(clean_msgs),
+                "thread_summary": str(ai_res.get("thread_summary") or f"Đã trích xuất {len(normalized_items)} đầu việc từ nhóm {group_name}."),
+                "items": normalized_items
+            }
+
+    # Fallback Rule Engine (siêu nhanh, hoạt động cả khi offline)
+    rule_items: List[Dict[str, Any]] = []
+    seen_fp = set()
+    for m in reversed(clean_msgs):
+        res = analyze_work_message(
+            text=m["text"],
+            group_name=group_name,
+            sender_name=m["sender"],
+            source="Zalo Thread Scan"
+        )
+        if res.get("is_work_related") and res["fingerprint"] not in seen_fp:
+            seen_fp.add(res["fingerprint"])
+            rule_items.append(res)
+        if len(rule_items) >= 8:
+            break
+
+    rule_items.reverse()
+    summary_txt = (
+        f"Đã phát hiện {len(rule_items)} đầu việc công trường từ {len(clean_msgs)} tin nhắn trong nhóm {group_name}."
+        if rule_items else
+        f"Đã quét {len(clean_msgs)} tin nhắn trong nhóm {group_name}, chưa thấy đầu việc mới cần lên kế hoạch."
+    )
+    return {
+        "ok": True,
+        "group": group_name,
+        "engine": "rule-engine",
+        "scanned_messages": len(clean_msgs),
+        "thread_summary": summary_txt,
+        "items": rule_items
+    }
+
+
+# =============================================================================
+# LƯU TRỮ & ĐỒNG BỘ 3 CHIỀU (LOCAL JSON + ZALO INBOX + GOOGLE SHEETS WEBHOOK)
+# =============================================================================
+
+def _load_json_safe(path: Path, default: Any) -> Any:
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"[WorkPlanner] WARN đọc {path}: {e}")
+    return default
+
+
+def _save_json_safe(path: Path, data: Any) -> bool:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception as e:
+        print(f"[WorkPlanner] WARN ghi {path}: {e}")
+        return False
+
+
+def sync_tasks_to_gsheet_async(tasks: List[Dict[str, Any]], webhook_url: str = "") -> None:
+    """Đẩy danh sách tasks lên Google Sheets Webhook trong nền để chống mất dữ liệu Cloud."""
+    url = (webhook_url or DEFAULT_GSHEET_WEBHOOK or "").strip()
+    if not url or not url.startswith("http"):
+        return
+
+    def _worker():
+        payload = {
+            "action": "sync_tasks",
+            "timestamp": datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+            "tasks": tasks
+        }
+        try:
+            if requests is not None:
+                resp = requests.post(url, json=payload, timeout=20)
+                if resp.status_code == 200:
+                    print(f"[WorkPlanner] ✅ Đã đồng bộ {len(tasks)} tasks lên Google Sheets.")
+            else:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    if r.status == 200:
+                        print(f"[WorkPlanner] ✅ Đã đồng bộ {len(tasks)} tasks lên Google Sheets.")
+        except Exception as ex:
+            print(f"[WorkPlanner] WARN đồng bộ Google Sheets: {ex}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def add_to_zalo_inbox(plan_item: Dict[str, Any], status: str = "inbox") -> Dict[str, Any]:
+    """Lưu đầu việc phát hiện từ Zalo vào kho zalo_work_plans.json (tránh trùng lặp)."""
+    with _IO_LOCK:
+        pfile = get_zalo_plans_file()
+        store = _load_json_safe(pfile, {"inbox": [], "history": [], "updated_at": ""})
+        inbox = store.setdefault("inbox", [])
+
+        fp = plan_item.get("fingerprint") or hashlib.md5(
+            str(plan_item.get("title", "")).encode("utf-8")
+        ).hexdigest()[:12]
+
+        for ex in inbox:
+            if ex.get("fingerprint") == fp:
+                # Cập nhật trạng thái nếu cần
+                if status != "inbox":
+                    ex["status"] = status
+                _save_json_safe(pfile, store)
+                return {"item": ex, "duplicate": True}
+
+        entry = dict(plan_item)
+        entry["id"] = entry.get("id") or f"zplan_{int(time.time())}_{fp[:4]}"
+        entry["fingerprint"] = fp
+        entry["status"] = status
+        entry["created_at"] = entry.get("detected_at") or datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+
+        inbox.insert(0, entry)
+        store["inbox"] = inbox[:120]
+        store["updated_at"] = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        _save_json_safe(pfile, store)
+        return {"item": entry, "duplicate": False}
+
+
+def save_plan_to_tasks(plan_item: Dict[str, Any], sync_gsheet: bool = True) -> Dict[str, Any]:
+    """
+    Chuyển 1 đầu việc kế hoạch (từ Zalo Web hoặc Zalo Bot) thành Task chính thức trong
+    user_personal_notes.json (tương thích Desktop Widget + Telegram + Google Sheets).
+    """
+    with _IO_LOCK:
+        notes_path = get_notes_file()
+        notes_data = _load_json_safe(notes_path, {
+            "lists": ["VST", "Việc cần làm của tôi", "S.I.S HCM", "Tết 2027"],
+            "current_list": "VST",
+            "tasks": [],
+            "gsheet_config": {
+                "webhook_url": DEFAULT_GSHEET_WEBHOOK,
+                "sheet_id": "",
+                "auto_sync": True,
+                "last_sync_time": ""
+            },
+            "scratchpad": "",
+            "history": []
+        })
+
+        proj = plan_item.get("project_list") or "VST"
+        lists = notes_data.setdefault("lists", ["VST", "Việc cần làm của tôi"])
+        if proj not in lists:
+            lists.append(proj)
+
+        title = (plan_item.get("title") or plan_item.get("clean_title") or "Công việc từ Zalo").strip()
+        due_date = (plan_item.get("due_date") or "Hôm nay").strip()
+        fp = plan_item.get("fingerprint") or ""
+        tasks = notes_data.setdefault("tasks", [])
+
+        # Chống trùng lặp trong 30 việc gần nhất
+        for ex in tasks[:30]:
+            if (fp and ex.get("fingerprint") == fp) or (
+                ex.get("title", "").lower() == title.lower() and ex.get("due_date") == due_date
+            ):
+                return {"saved": True, "duplicate": True, "task": ex}
+
+        now_dt = datetime.datetime.now()
+        now_str = now_dt.strftime("%d/%m/%Y %H:%M")
+        steps = plan_item.get("suggested_steps") or []
+        steps_txt = "\n".join(f"  - {s}" for s in steps[:3])
+        codes = plan_item.get("doc_codes") or []
+        codes_str = ", ".join(codes) if codes else "Không"
+
+        details_lines = [
+            f"🏢 Nguồn: {plan_item.get('group', 'Nhóm Zalo')} ({plan_item.get('source', 'Zalo')})",
+            f"👤 Người gửi: {plan_item.get('sender', 'Thành viên')} | 🎯 Phụ trách: {plan_item.get('assignee', 'BCH')}",
+            f"🏷️ Phân loại: {plan_item.get('category_label', 'Công việc')} | {plan_item.get('priority_label', '🟠 P2')}",
+            f"🕒 Thời hạn: {due_date}",
+        ]
+        if plan_item.get("location"):
+            details_lines.append(f"📍 Khu vực/Địa điểm: {plan_item['location']}")
+        if codes:
+            details_lines.append(f"📎 Mã hồ sơ: {codes_str}")
+        if plan_item.get("raw_text"):
+            details_lines.append(f"💬 Trích dẫn Zalo: \"{plan_item['raw_text'][:280]}\"")
+        if steps_txt:
+            details_lines.append(f"🛠️ Gợi ý triển khai:\n{steps_txt}")
+        details_lines.append(f"🤖 Tự động lập kế hoạch bởi Su Su lúc {now_str}")
+
+        task_id = f"tsk_zalo_{int(time.time())}_{now_dt.microsecond // 1000}"
+        new_task = {
+            "id": task_id,
+            "fingerprint": fp,
+            "list": proj,
+            "title": title,
+            "details": "\n".join(details_lines),
+            "due_date": due_date,
+            "due_iso": plan_item.get("due_iso", ""),
+            "category": plan_item.get("category", "GIAO_VIEC"),
+            "priority": plan_item.get("priority", "P2_QUAN_TRONG"),
+            "assignee": plan_item.get("assignee", "BCH Công trường"),
+            "location": plan_item.get("location", ""),
+            "doc_codes": codes,
+            "source": plan_item.get("source", "Zalo"),
+            "group": plan_item.get("group", "Nhóm Zalo"),
+            "starred": plan_item.get("priority") == "P1_KHAN" or plan_item.get("category") in ("HOP", "SU_CO"),
+            "completed": False,
+            "created_at": now_str,
+            "completed_at": ""
+        }
+
+        tasks.insert(0, new_task)
+        notes_data.setdefault("history", []).insert(0, {
+            "action": "ZALO KẾ HOẠCH",
+            "text": f"[{proj}] {title}",
+            "timestamp": now_str
+        })
+        notes_data["history"] = notes_data["history"][:60]
+
+        _save_json_safe(notes_path, notes_data)
+
+        # Cập nhật trạng thái trong inbox zalo_work_plans.json
+        pfile = get_zalo_plans_file()
+        store = _load_json_safe(pfile, {"inbox": [], "history": []})
+        found_in_inbox = False
+        for it in store.get("inbox", []):
+            if (fp and it.get("fingerprint") == fp) or it.get("id") == plan_item.get("id"):
+                it["status"] = "planned"
+                it["task_id"] = task_id
+                found_in_inbox = True
+                break
+        if not found_in_inbox:
+            entry = dict(plan_item)
+            entry["id"] = entry.get("id") or f"zplan_{int(time.time())}"
+            entry["status"] = "planned"
+            entry["task_id"] = task_id
+            store.setdefault("inbox", []).insert(0, entry)
+        store["inbox"] = store.get("inbox", [])[:120]
+        _save_json_safe(pfile, store)
+
+        # Đồng bộ Google Sheets trong nền
+        if sync_gsheet:
+            gs_cfg = notes_data.get("gsheet_config", {})
+            wh_url = gs_cfg.get("webhook_url") or DEFAULT_GSHEET_WEBHOOK
+            if gs_cfg.get("auto_sync", True) and wh_url:
+                sync_tasks_to_gsheet_async(tasks, wh_url)
+
+        return {"saved": True, "duplicate": False, "task": new_task}
+
+
+def approve_inbox_item(item_id: str, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Duyệt 1 mục trong Zalo Inbox và chuyển thành Task chính thức."""
+    pfile = get_zalo_plans_file()
+    store = _load_json_safe(pfile, {"inbox": []})
+    target = None
+    for it in store.get("inbox", []):
+        if it.get("id") == item_id or it.get("fingerprint") == item_id:
+            target = dict(it)
+            break
+
+    if not target:
+        if overrides and overrides.get("title"):
+            target = dict(overrides)
+        else:
+            return {"ok": False, "error": "Không tìm thấy mục công việc trong hộp thư Zalo."}
+
+    if overrides:
+        for k in ("title", "clean_title", "due_date", "assignee", "priority", "project_list", "location", "category"):
+            if overrides.get(k):
+                target[k] = overrides[k]
+
+    res = save_plan_to_tasks(target, sync_gsheet=True)
+    return {"ok": True, **res}
+
+
+def dismiss_inbox_item(item_id: str) -> bool:
+    """Đánh dấu bỏ qua 1 tin trong Zalo Inbox."""
+    with _IO_LOCK:
+        pfile = get_zalo_plans_file()
+        store = _load_json_safe(pfile, {"inbox": []})
+        changed = False
+        for it in store.get("inbox", []):
+            if it.get("id") == item_id or it.get("fingerprint") == item_id:
+                it["status"] = "dismissed"
+                changed = True
+                break
+        if changed:
+            _save_json_safe(pfile, store)
+        return changed
+
+
+def toggle_task_completed(task_id: str) -> Dict[str, Any]:
+    """Đánh dấu hoàn thành hoặc mở lại 1 công việc trong Sổ tay Su Su."""
+    with _IO_LOCK:
+        notes_path = get_notes_file()
+        notes_data = _load_json_safe(notes_path, {"tasks": []})
+        tasks = notes_data.get("tasks", [])
+        for t in tasks:
+            if t.get("id") == task_id:
+                now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+                t["completed"] = not bool(t.get("completed"))
+                t["completed_at"] = now_str if t["completed"] else ""
+                _save_json_safe(notes_path, notes_data)
+
+                gs_cfg = notes_data.get("gsheet_config", {})
+                wh_url = gs_cfg.get("webhook_url") or DEFAULT_GSHEET_WEBHOOK
+                if gs_cfg.get("auto_sync", True) and wh_url:
+                    sync_tasks_to_gsheet_async(tasks, wh_url)
+                return {"ok": True, "task": t}
+        return {"ok": False, "error": "Không tìm thấy task_id."}
+
+
+def get_plans_snapshot(list_filter: str = "") -> Dict[str, Any]:
+    """Lấy toàn bộ trạng thái Zalo Inbox + Danh sách Kế hoạch đang theo dõi cho UI nhúng."""
+    notes_data = _load_json_safe(get_notes_file(), {"lists": ["VST"], "tasks": []})
+    zalo_store = _load_json_safe(get_zalo_plans_file(), {"inbox": []})
+
+    tasks = notes_data.get("tasks", [])
+    if list_filter and list_filter not in ("ALL", "Tất cả"):
+        tasks = [t for t in tasks if t.get("list") == list_filter]
+
+    inbox_pending = [it for it in zalo_store.get("inbox", []) if it.get("status") == "inbox"]
+    inbox_planned = [it for it in zalo_store.get("inbox", []) if it.get("status") == "planned"]
+
+    open_tasks = [t for t in tasks if not t.get("completed")]
+    done_tasks = [t for t in tasks if t.get("completed")]
+
+    return {
+        "ok": True,
+        "lists": notes_data.get("lists", ["VST", "Việc cần làm của tôi"]),
+        "stats": {
+            "inbox_pending": len(inbox_pending),
+            "inbox_planned": len(inbox_planned),
+            "tasks_open": len(open_tasks),
+            "tasks_done": len(done_tasks),
+            "p1_urgent": sum(1 for t in open_tasks if t.get("starred") or t.get("priority") == "P1_KHAN")
+        },
+        "inbox": inbox_pending[:30],
+        "tasks": (open_tasks + done_tasks[:10])[:50],
+        "updated_at": datetime.datetime.now().strftime("%H:%M %d/%m/%Y")
+    }
+
+
+def format_daily_work_plan_markdown(list_filter: str = "") -> str:
+    """Xuất bản Kế Hoạch Công Việc rút gọn (cho Telegram /kehoach, Zalo /kehoach và nút Copy)."""
+    snap = get_plans_snapshot(list_filter=list_filter)
+    open_tasks = [t for t in snap["tasks"] if not t.get("completed")]
+    p1 = [t for t in open_tasks if t.get("priority") == "P1_KHAN" or t.get("starred")]
+    p2 = [t for t in open_tasks if t not in p1]
+    now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    lines = [
+        f"📋 *KẾ HOẠCH CÔNG VIỆC SU SU — {now_str}*",
+        f"_(Mở: {snap['stats']['tasks_open']} việc | Khẩn P1: {len(p1)} | Chờ duyệt từ Zalo: {snap['stats']['inbox_pending']})_",
+        "━━━━━━━━━━━━━━━━━━━━"
+    ]
+
+    if p1:
+        lines.append("🔴 *ƯU TIÊN KHẨN / TRỌNG TÂM (P1):*")
+        for idx, t in enumerate(p1[:8], 1):
+            due = f" • 🕒 `{t.get('due_date')}`" if t.get("due_date") else ""
+            pic = f" • 👤 {t.get('assignee')}" if t.get("assignee") else ""
+            lines.append(f"{idx}. *{t.get('title')}*{due}{pic}")
+        lines.append("")
+
+    if p2:
+        lines.append("🟠 *KẾ HOẠCH TRIỂN KHAI & THEO DÕI (P2/P3):*")
+        for idx, t in enumerate(p2[:8], 1):
+            due = f" • 🕒 `{t.get('due_date')}`" if t.get("due_date") else ""
+            lines.append(f"{idx}. {t.get('title')}{due}")
+        lines.append("")
+
+    if not open_tasks:
+        lines.append("✅ Hiện không còn đầu việc tồn đọng nào!")
+
+    if snap["inbox"]:
+        lines.append(f"📥 *Đang có {len(snap['inbox'])} tin công việc mới từ Zalo chờ duyệt trong bảng nhúng.*")
+
+    return "\n".join(lines)
+
+
+def format_work_plan_telegram(plan_item: Dict[str, Any], auto_saved: bool = False) -> Tuple[str, Dict[str, Any]]:
+    """Tạo tin nhắn cảnh báo Telegram kèm nút bấm tương tác 1 chạm cho công việc đọc từ Zalo."""
+    icon = plan_item.get("category_icon", "📋")
+    cat_label = plan_item.get("category_label", "Công việc")
+    pri_label = plan_item.get("priority_label", "🟠 QUAN TRỌNG (P2)")
+    status_line = (
+        "✅ *ĐÃ TỰ ĐỘNG LƯU VÀO KẾ HOẠCH SU SU & ĐỒNG BỘ GOOGLE SHEETS!*"
+        if auto_saved else
+        "📥 *PHÁT HIỆN ĐẦU VIỆC MỚI TỪ ZALO — CHỜ GĐDA XÁC NHẬN LÊN KẾ HOẠCH:*"
+    )
+
+    lines = [
+        f"{icon} *SU SU ZALO WORK PLANNER — {cat_label.upper()}*",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🏢 *Nhóm:* `{plan_item.get('group', 'Zalo')}` | 📂 *Dự án:* `{plan_item.get('project_list', 'VST')}`",
+        f"👤 *Người gửi:* `{plan_item.get('sender', 'Thành viên')}` | 🎯 *Phụ trách:* `{plan_item.get('assignee', 'BCH')}`",
+        f"⚡ *Mức độ:* {pri_label}",
+        f"🕒 *Thời hạn:* `{plan_item.get('due_date', 'Trong tuần')}`",
+    ]
+    if plan_item.get("location"):
+        lines.append(f"📍 *Khu vực:* `{plan_item['location']}`")
+    if plan_item.get("doc_codes"):
+        lines.append(f"📎 *Mã hồ sơ:* `{', '.join(plan_item['doc_codes'])}`")
+
+    lines.extend([
+        "",
+        f"📌 *ĐẦU VIỆC:* *{plan_item.get('clean_title') or plan_item.get('title')}*",
+        f"💬 _Trích dẫn:_ \"{str(plan_item.get('raw_text', ''))[:260]}\"",
+        "━━━━━━━━━━━━━━━━━━━━",
+        status_line
+    ])
+
+    item_ref = plan_item.get("id") or plan_item.get("fingerprint") or "latest"
+    buttons = []
+    if not auto_saved:
+        buttons.append([
+            {"text": "✅ Thêm Vào Kế Hoạch", "callback_data": f"zplan_ok:{item_ref[:40]}"},
+            {"text": "🗑️ Bỏ Qua", "callback_data": f"zplan_no:{item_ref[:40]}"}
+        ])
+    buttons.append([
+        {"text": "📋 Xem Kế Hoạch Hôm Nay", "callback_data": "work_plan_today"},
+        {"text": "💬 Mở Zalo Web", "url": "https://chat.zalo.me"}
+    ])
+    return "\n".join(lines), {"inline_keyboard": buttons}
+
+
+if __name__ == "__main__":
+    # Smoke test CLI nhanh
+    samples = [
+        ("BCH Vietstar - Novacons", "Mr Long CHT", "Ok anh"),
+        ("BCH Vietstar - Novacons", "Mr Long CHT", "Nhờ phòng Shop hoàn thiện bản vẽ SDS.007.R01 thép vách hố rác Zone 1 trước 15h chiều mai 16/12 để kịp nghiệm thu đổ bê tông"),
+        ("TVGS FQM - Vietstar", "Anh Tuấn VCC", "Mời BCH họp giao ban kỹ thuật 3 bên lúc 09h00 thứ 5 tại VP Ban QLDA về tiến độ cấp phối bê tông M450R28W12"),
+    ]
+    for grp, snd, msg in samples:
+        res = analyze_work_message(msg, group_name=grp, sender_name=snd)
+        print(f"[{grp}] '{msg[:45]}...' -> work={res.get('is_work_related')} score={res.get('work_score')} cat={res.get('category')} due={res.get('due_date')} pic={res.get('assignee')}")

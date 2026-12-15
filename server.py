@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Dict, Any
 
 from fastapi import FastAPI, Request, Response, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
 # Định vị thư mục
@@ -44,7 +45,16 @@ except ImportError:
     except ImportError:
         get_zalo_bot_engine = None
 
-app = FastAPI(title="Su Su Telegram Bot - Google Cloud Run", version="1.0.0")
+app = FastAPI(title="Su Su Telegram & Zalo Work Planner Cloud", version="2.0.0")
+
+# Cho phép Chrome Extension nhúng trong Zalo Web (chat.zalo.me) gọi API Cloud an toàn
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 # Khởi tạo Bot instance
 bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -60,6 +70,7 @@ def on_startup():
     try:
         commands = [
             {"command": "start", "description": "🌸 Khởi động & Menu chính"},
+            {"command": "kehoach", "description": "📋 Bảng Kế hoạch công việc (Zalo & VST)"},
             {"command": "digest", "description": "⚡ Báo cáo tiêu điểm 17h30 (Daily)"},
             {"command": "thammuu", "description": "📊 Bản tin Tham mưu GĐDA"},
             {"command": "duan", "description": "🏢 Hồ sơ dự án Vietstar (344 Tỷ)"},
@@ -295,24 +306,199 @@ async def auto_schedule_meeting(request: Request):
 
 @app.post("/api/zalo-webhook")
 async def zalo_webhook(request: Request):
-    """Tiếp nhận payload trực tiếp từ Zalo Extension để ghi nhận tri thức và tự động lên lịch họp."""
+    """Tiếp nhận payload từ Zalo Extension để phân tích 8 nhóm công việc và tự động lên kế hoạch."""
     try:
         payload = await request.json()
         text = payload.get("text", "")
         group = payload.get("group", "Nhóm Zalo")
         sender = payload.get("sender", "Thành viên")
+        recent_ctx = payload.get("recentContext", "")
 
         try:
-            from qshien.desktop_assistant.meeting_scheduler import auto_save_meeting_to_tasks, is_meeting_notice
+            from qshien.desktop_assistant.work_planner_engine import analyze_work_message, add_to_zalo_inbox, save_plan_to_tasks
         except ImportError:
-            from meeting_scheduler import auto_save_meeting_to_tasks, is_meeting_notice
+            from work_planner_engine import analyze_work_message, add_to_zalo_inbox, save_plan_to_tasks
 
-        if is_meeting_notice(text):
-            task = auto_save_meeting_to_tasks(text=text, group_name=group, sender_name=sender, source_type="Zalo")
-            if task:
-                print(f"[Zalo Webhook] Đã tự động tạo Google Task cho lịch họp: {task.get('title')}", flush=True)
+        analysis = analyze_work_message(text=text, group_name=group, sender_name=sender, recent_context=recent_ctx, source="Zalo Web")
+        if analysis.get("is_work_related"):
+            if analysis.get("auto_plan_recommended"):
+                save_plan_to_tasks(analysis, sync_gsheet=True)
+                add_to_zalo_inbox(analysis, status="planned")
+            else:
+                add_to_zalo_inbox(analysis, status="inbox")
+        return {"ok": True, "analysis": analysis}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
-        return {"ok": True}
+
+# =============================================================================
+# SU SU ZALO WORK PLANNER API v2.0 (Tương thích 100% với Local Bridge 127.0.0.1:8765)
+# =============================================================================
+
+def _import_work_planner():
+    try:
+        from qshien.desktop_assistant import work_planner_engine as wp
+        return wp
+    except ImportError:
+        import work_planner_engine as wp
+        return wp
+
+
+@app.post("/api/analyze-message")
+async def api_analyze_message(request: Request):
+    """Phân tích 1 tin nhắn Zalo mới và tự lưu kế hoạch / hộp chờ duyệt + đồng bộ Google Sheets."""
+    try:
+        body = await request.json()
+        wp = _import_work_planner()
+        text = str(body.get("text") or "").strip()
+        group = str(body.get("group") or "Nhóm Zalo").strip()
+        sender = str(body.get("sender") or "Thành viên").strip()
+        recent_ctx = str(body.get("recentContext") or body.get("recent_context") or "")
+        auto_mode = str(body.get("autoMode") or "smart").lower()
+
+        analysis = wp.analyze_work_message(text=text, group_name=group, sender_name=sender, recent_context=recent_ctx, source="Zalo Web")
+        if not analysis.get("is_work_related"):
+            return {"ok": True, "analysis": analysis, "saved_to_tasks": False, "saved_to_inbox": False}
+
+        should_auto = auto_mode == "all" or (auto_mode == "smart" and bool(analysis.get("auto_plan_recommended")))
+        saved_to_tasks = False
+        task_obj = None
+
+        if should_auto:
+            save_res = wp.save_plan_to_tasks(analysis, sync_gsheet=True)
+            saved_to_tasks = bool(save_res.get("saved"))
+            task_obj = save_res.get("task")
+            inbox_res = wp.add_to_zalo_inbox(analysis, status="planned")
+        else:
+            inbox_res = wp.add_to_zalo_inbox(analysis, status="inbox")
+
+        return {
+            "ok": True,
+            "analysis": analysis,
+            "inbox_item": inbox_res.get("item"),
+            "saved_to_tasks": saved_to_tasks,
+            "saved_to_inbox": True,
+            "task": task_obj,
+            "duplicate": bool(inbox_res.get("duplicate"))
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/analyze-thread")
+async def api_analyze_thread(request: Request):
+    """Phân tích AI cả chuỗi hội thoại Zalo (tối đa 40 tin nhắn) thành Action Plan."""
+    try:
+        body = await request.json()
+        wp = _import_work_planner()
+        group = str(body.get("group") or "Nhóm Zalo").strip()
+        messages = body.get("messages") or []
+        use_ai = bool(body.get("useAi", True))
+
+        res = wp.analyze_conversation_thread(group_name=group, messages=messages, use_ai=use_ai)
+        saved_items = []
+        for it in res.get("items", []):
+            box = wp.add_to_zalo_inbox(it, status="inbox")
+            saved_items.append(box["item"])
+        res["items"] = saved_items
+        return res
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/api/plans")
+async def api_get_plans(request: Request):
+    """Lấy danh sách Zalo Inbox + Sổ tay Kế hoạch cho giao diện nhúng trên Zalo Web."""
+    try:
+        wp = _import_work_planner()
+        list_filter = request.query_params.get("list", "")
+        return wp.get_plans_snapshot(list_filter=list_filter)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/api/daily-plan")
+async def api_daily_plan(request: Request):
+    """Xuất bản Kế hoạch Công việc rút gọn dạng Markdown."""
+    try:
+        wp = _import_work_planner()
+        list_filter = request.query_params.get("list", "")
+        return {"ok": True, "markdown": wp.format_daily_work_plan_markdown(list_filter=list_filter)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/plans/approve")
+async def api_approve_plan(request: Request):
+    """Duyệt 1 mục Zalo Inbox hoặc tạo nhanh 1 đầu việc thành Kế hoạch chính thức."""
+    try:
+        body = await request.json()
+        wp = _import_work_planner()
+        item_id = str(body.get("id") or body.get("fingerprint") or "").strip()
+        if item_id:
+            return wp.approve_inbox_item(item_id, overrides=body.get("overrides") or body)
+        direct_item = wp.analyze_work_message(
+            text=str(body.get("raw_text") or body.get("title") or ""),
+            group_name=str(body.get("group") or "Zalo Web"),
+            sender_name=str(body.get("sender") or "GĐDA"),
+            source="Zalo Quick Plan"
+        )
+        merged = {
+            **direct_item,
+            "is_work_related": True,
+            "title": str(body.get("title") or direct_item.get("title") or "Công việc từ Zalo"),
+            "clean_title": str(body.get("clean_title") or body.get("title") or ""),
+            "due_date": str(body.get("due_date") or direct_item.get("due_date") or "Hôm nay"),
+            "assignee": str(body.get("assignee") or direct_item.get("assignee") or "BCH Công trường"),
+            "priority": str(body.get("priority") or direct_item.get("priority") or "P2_QUAN_TRONG"),
+            "project_list": str(body.get("project_list") or direct_item.get("project_list") or "VST"),
+            "group": str(body.get("group") or "Zalo Web"),
+            "raw_text": str(body.get("raw_text") or body.get("title") or ""),
+            "source": str(body.get("source") or "Zalo Quick Plan"),
+        }
+        return {"ok": True, **wp.save_plan_to_tasks(merged, sync_gsheet=True)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/plans/approve-batch")
+async def api_approve_batch(request: Request):
+    """Lưu hàng loạt các đầu việc được chọn sau khi Quét Hội Thoại AI."""
+    try:
+        body = await request.json()
+        wp = _import_work_planner()
+        items = body.get("items") or []
+        created = []
+        for it in items:
+            if isinstance(it, dict):
+                r = wp.save_plan_to_tasks(it, sync_gsheet=False)
+                if r.get("task"):
+                    created.append(r["task"])
+        if created:
+            nd = wp._load_json_safe(wp.get_notes_file(), {})
+            wh = nd.get("gsheet_config", {}).get("webhook_url") or wp.DEFAULT_GSHEET_WEBHOOK
+            wp.sync_tasks_to_gsheet_async(nd.get("tasks", []), wh)
+        return {"ok": True, "saved_count": len(created), "tasks": created}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/plans/dismiss")
+async def api_dismiss_plan(request: Request):
+    try:
+        body = await request.json()
+        wp = _import_work_planner()
+        return {"ok": wp.dismiss_inbox_item(str(body.get("id") or body.get("fingerprint") or ""))}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/plans/toggle")
+async def api_toggle_task(request: Request):
+    try:
+        body = await request.json()
+        wp = _import_work_planner()
+        return wp.toggle_task_completed(str(body.get("id") or ""))
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

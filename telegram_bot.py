@@ -1082,14 +1082,43 @@ class SuSuTelegramBot:
         self.client.send_message(chat_id, "\n".join(lines), reply_markup=markup)
 
     def handle_add_task(self, chat_id: int, task_content: str):
-        """Thêm nhanh task công việc."""
+        """Thêm nhanh task công việc và tự động đồng bộ Google Sheets."""
         content = task_content.strip()
         if not content:
             self.client.send_message(chat_id, "💡 Vui lòng gõ nội dung công việc, ví dụ: `/task Nghiệm thu cốt thép đài móng trục 1-4 lúc 15h`")
             return
 
-        notes_file = DATA_DIR / "user_personal_notes.json"
+        try:
+            try:
+                from qshien.desktop_assistant.work_planner_engine import analyze_work_message, save_plan_to_tasks
+            except ImportError:
+                from work_planner_engine import analyze_work_message, save_plan_to_tasks
 
+            parsed = analyze_work_message(content, group_name="Telegram GĐDA", sender_name="GĐDA", source="Telegram")
+            plan_item = {
+                **parsed,
+                "is_work_related": True,
+                "title": content,
+                "clean_title": content,
+                "raw_text": content,
+                "due_date": parsed.get("due_date") or "Hôm nay",
+                "project_list": parsed.get("project_list") or "VST",
+                "source": "Telegram",
+                "group": "Telegram GĐDA",
+                "sender": "GĐDA"
+            }
+            res = save_plan_to_tasks(plan_item, sync_gsheet=True)
+            t = res.get("task") or {}
+            self.client.send_message(
+                chat_id,
+                f"✅ *Đã lưu công việc vào Kế Hoạch Su Su ({t.get('list', 'VST')}) & đồng bộ Google Sheets:*\n\n"
+                f"📌 *{content}*\n🕒 Hạn: `{t.get('due_date', 'Hôm nay')}`"
+            )
+            return
+        except Exception as e:
+            print(f"[Telegram handle_add_task WorkPlanner fallback] {e}")
+
+        notes_file = DATA_DIR / "user_personal_notes.json"
         new_task = {
             "id": f"tsk_tele_{int(time.time())}",
             "list": "VST",
@@ -1559,6 +1588,53 @@ class SuSuTelegramBot:
         task_title = f"Khắc phục sự vụ ảnh hiện trường ({now_str})"
         self.handle_add_task(chat_id, task_title)
 
+    def handle_work_plan(self, chat_id: int):
+        """Hiển thị Bảng Kế Hoạch Công Việc tổng hợp từ Zalo & Sổ tay Su Su."""
+        try:
+            try:
+                from qshien.desktop_assistant.work_planner_engine import format_daily_work_plan_markdown
+            except ImportError:
+                from work_planner_engine import format_daily_work_plan_markdown
+            msg = format_daily_work_plan_markdown()
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "📋 Danh Sách Tasks VST", "callback_data": "tasks_list"},
+                        {"text": "⚡ Báo Cáo 17h30", "callback_data": "digest_now"}
+                    ],
+                    [{"text": "💬 Mở Zalo Web", "url": "https://chat.zalo.me"}]
+                ]
+            }
+            self.client.send_message(chat_id, msg, reply_markup=markup)
+        except Exception as e:
+            self.client.send_message(chat_id, f"⚠️ Không thể tải Bảng Kế Hoạch: {e}")
+
+    def handle_zalo_plan_callback(self, chat_id: int, cb_data: str):
+        """Xử lý nút bấm 1 chạm duyệt/bỏ qua đầu việc Zalo trên Telegram."""
+        try:
+            try:
+                from qshien.desktop_assistant.work_planner_engine import approve_inbox_item, dismiss_inbox_item
+            except ImportError:
+                from work_planner_engine import approve_inbox_item, dismiss_inbox_item
+
+            if cb_data.startswith("zplan_ok:"):
+                item_id = cb_data.split(":", 1)[1]
+                res = approve_inbox_item(item_id)
+                if res.get("ok"):
+                    t = res.get("task") or {}
+                    self.client.send_message(
+                        chat_id,
+                        f"✅ *Đã xác nhận thêm vào Kế Hoạch Su Su & đồng bộ Google Sheets:*\n\n📌 *{t.get('title', 'Đầu việc Zalo')}*\n🕒 Hạn: `{t.get('due_date', 'Trong tuần')}`"
+                    )
+                else:
+                    self.client.send_message(chat_id, "ℹ️ Mục công việc này đã được xử lý trước đó hoặc hết hạn lưu tạm trên Cloud.")
+            elif cb_data.startswith("zplan_no:"):
+                item_id = cb_data.split(":", 1)[1]
+                dismiss_inbox_item(item_id)
+                self.client.send_message(chat_id, "🗑️ Đã bỏ qua tin nhắn này khỏi Hộp kế hoạch Zalo.")
+        except Exception as e:
+            self.client.send_message(chat_id, f"⚠️ Lỗi xử lý nút Kế hoạch Zalo: {e}")
+
     # =========================================================================
     # VÒNG LẶP POLLING CHÍNH
     # =========================================================================
@@ -1615,6 +1691,10 @@ class SuSuTelegramBot:
                         self.handle_biorhythm_tuvi(chat_id, 0)
             elif cb_data == "digest_now":
                 self.handle_daily_digest(chat_id)
+            elif cb_data == "work_plan_today":
+                self.handle_work_plan(chat_id)
+            elif cb_data.startswith("zplan_ok:") or cb_data.startswith("zplan_no:"):
+                self.handle_zalo_plan_callback(chat_id, cb_data)
             elif cb_data.startswith("vis_task:"):
                 self.handle_add_task_from_vision(chat_id, cb_data)
             elif cb_data.startswith("vis_ok:"):
@@ -1694,6 +1774,11 @@ class SuSuTelegramBot:
         # 0.0 Báo Cáo Tiêu Điểm Công Trường Cuối Ngày 17h30 (Daily Construction Digest)
         if any(kw in t_lower for kw in ("báo cáo 17h30", "bao cao 17h30", "daily digest", "báo cáo ngày", "bao cao ngay", "tổng hợp ngày", "tong hop ngay", "digest")) or t_lower in ("/digest", "/baocao", "/daily", "/summary"):
             self.handle_daily_digest(chat_id)
+            return
+
+        # 0.0.1 Bảng Kế Hoạch Công Việc từ Zalo & Sổ tay Su Su
+        if any(kw in t_lower for kw in ("kế hoạch zalo", "ke hoach zalo", "bảng kế hoạch", "bang ke hoach", "lập kế hoạch")) or t_lower in ("/plan", "/zalo_plan"):
+            self.handle_work_plan(chat_id)
             return
 
         # 0. Tham Mưu Giám Đốc Dự Án (GĐDA) & Phân Công Giao Việc
