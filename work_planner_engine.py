@@ -902,37 +902,133 @@ def _save_json_safe(path: Path, data: Any) -> bool:
         return False
 
 
-def sync_tasks_to_gsheet_async(tasks: List[Dict[str, Any]], webhook_url: str = "") -> None:
-    """Đẩy danh sách tasks lên Google Sheets Webhook trong nền để chống mất dữ liệu Cloud."""
-    url = (webhook_url or DEFAULT_GSHEET_WEBHOOK or "").strip()
+def sync_tasks_to_google_sync(
+    tasks: List[Dict[str, Any]],
+    webhook_url: str = "",
+    sync_google_tasks: bool = True,
+    timeout: int = 20
+) -> Dict[str, Any]:
+    """
+    Đẩy đồng bộ CÓ XÁC NHẬN lên Google Sheets + Google Tasks THẬT (qua Apps Script Webhook).
+    Trả về chi tiết: gsheet_ok, sheet_url, gtasks_enabled, gtasks_synced, gtasks_url, message.
+    """
+    notes_path = get_notes_file()
+    notes_data = _load_json_safe(notes_path, {})
+    gs_cfg = notes_data.get("gsheet_config") or {}
+    url = (webhook_url or gs_cfg.get("webhook_url") or DEFAULT_GSHEET_WEBHOOK or "").strip()
+
+    base_result: Dict[str, Any] = {
+        "gsheet_ok": False,
+        "sheet_url": gs_cfg.get("sheet_url") or (f"https://docs.google.com/spreadsheets/d/{gs_cfg['sheet_id']}/edit" if gs_cfg.get("sheet_id") else ""),
+        "sheet_id": gs_cfg.get("sheet_id", ""),
+        "gtasks_url": "https://tasks.google.com",
+        "gtasks_enabled": bool(gs_cfg.get("gtasks_enabled", False)),
+        "gtasks_synced": 0,
+        "gtasks_created": 0,
+        "gtasks_updated": 0,
+        "script_version": gs_cfg.get("script_version", "1.0"),
+        "synced_count": 0,
+        "message": ""
+    }
+
     if not url or not url.startswith("http"):
-        return
+        base_result["message"] = "Chưa cấu hình URL Webhook Google Sheet."
+        return base_result
 
-    def _worker():
-        payload = {
-            "action": "sync_tasks",
-            "timestamp": now_vn().strftime("%d/%m/%Y %H:%M:%S"),
-            "tasks": tasks
-        }
-        try:
-            if requests is not None:
-                resp = requests.post(url, json=payload, timeout=20)
-                if resp.status_code == 200:
-                    print(f"[WorkPlanner] ✅ Đã đồng bộ {len(tasks)} tasks lên Google Sheets.")
-            else:
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers={"Content-Type": "application/json; charset=utf-8"},
-                    method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=20) as r:
-                    if r.status == 200:
-                        print(f"[WorkPlanner] ✅ Đã đồng bộ {len(tasks)} tasks lên Google Sheets.")
-        except Exception as ex:
-            print(f"[WorkPlanner] WARN đồng bộ Google Sheets: {ex}")
+    payload = {
+        "action": "sync_tasks",
+        "sync_google_tasks": bool(sync_google_tasks),
+        "timestamp": now_vn().strftime("%d/%m/%Y %H:%M:%S"),
+        "tasks": tasks
+    }
 
-    threading.Thread(target=_worker, daemon=True).start()
+    try:
+        res_json: Dict[str, Any] = {}
+        if requests is not None:
+            resp = requests.post(url, json=payload, timeout=timeout)
+            if resp.status_code != 200:
+                base_result["message"] = f"Google Webhook trả HTTP {resp.status_code}"
+                return base_result
+            try:
+                res_json = resp.json()
+            except Exception:
+                res_json = {"status": "success", "message": resp.text[:160]}
+        else:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "SuSu-WorkPlanner/2.1"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                if r.status != 200:
+                    base_result["message"] = f"Google Webhook trả HTTP {r.status}"
+                    return base_result
+                raw_txt = r.read().decode("utf-8", errors="replace")
+                try:
+                    res_json = json.loads(raw_txt)
+                except Exception:
+                    res_json = {"status": "success", "message": raw_txt[:160]}
+
+        ok = res_json.get("status") != "error"
+        base_result["gsheet_ok"] = ok
+        base_result["synced_count"] = int(res_json.get("count") or len(tasks))
+        base_result["script_version"] = str(res_json.get("version") or "1.0")
+        if res_json.get("sheet_url"):
+            base_result["sheet_url"] = str(res_json["sheet_url"])
+        if res_json.get("sheet_id"):
+            base_result["sheet_id"] = str(res_json["sheet_id"])
+        if res_json.get("gtasks_url"):
+            base_result["gtasks_url"] = str(res_json["gtasks_url"])
+
+        base_result["gtasks_enabled"] = bool(res_json.get("gtasks_enabled", False))
+        base_result["gtasks_synced"] = int(res_json.get("gtasks_synced") or 0)
+        base_result["gtasks_created"] = int(res_json.get("gtasks_created") or 0)
+        base_result["gtasks_updated"] = int(res_json.get("gtasks_updated") or 0)
+        base_result["message"] = str(res_json.get("message") or ("Đã đồng bộ Google Sheet thành công" if ok else "Lỗi đồng bộ"))
+
+        # Lưu ngược metadata sheet_url + google_task_id vào user_personal_notes.json
+        mapping = res_json.get("gtasks_mapping") if isinstance(res_json.get("gtasks_mapping"), dict) else {}
+        with _IO_LOCK:
+            nd = _load_json_safe(notes_path, {})
+            if isinstance(nd, dict):
+                gcfg = nd.setdefault("gsheet_config", {})
+                gcfg["webhook_url"] = url
+                gcfg["auto_sync"] = True
+                if base_result["sheet_url"]:
+                    gcfg["sheet_url"] = base_result["sheet_url"]
+                if base_result["sheet_id"]:
+                    gcfg["sheet_id"] = base_result["sheet_id"]
+                gcfg["gtasks_enabled"] = base_result["gtasks_enabled"]
+                gcfg["script_version"] = base_result["script_version"]
+                gcfg["last_sync_time"] = now_vn().strftime("%H:%M %d/%m")
+                gcfg["last_sync_status"] = "OK" if ok else "ERROR"
+
+                if mapping:
+                    for t in nd.get("tasks", []):
+                        tid = str(t.get("id") or "")
+                        if tid in mapping and isinstance(mapping[tid], dict):
+                            t["google_task_id"] = mapping[tid].get("google_task_id", "")
+                            t["google_tasklist_id"] = mapping[tid].get("google_tasklist_id", "")
+                            t["synced_google_tasks"] = True
+                if ok:
+                    for t in nd.get("tasks", []):
+                        t["synced_google_sheet"] = True
+                _save_json_safe(notes_path, nd)
+
+        return base_result
+    except Exception as ex:
+        base_result["message"] = f"Không thể kết nối Google Webhook: {ex}"
+        return base_result
+
+
+def sync_tasks_to_gsheet_async(tasks: List[Dict[str, Any]], webhook_url: str = "") -> None:
+    """Đẩy danh sách tasks lên Google Sheets + Google Tasks Webhook trong nền."""
+    threading.Thread(
+        target=sync_tasks_to_google_sync,
+        args=(tasks, webhook_url, True, 20),
+        daemon=True
+    ).start()
 
 
 def pull_tasks_from_gsheet_merge(webhook_url: str = "") -> Dict[str, Any]:
@@ -964,11 +1060,23 @@ def pull_tasks_from_gsheet_merge(webhook_url: str = "") -> Dict[str, Any]:
 
         remote_tasks = raw.get("tasks", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
         added = 0
+        updated_done = 0
         with _IO_LOCK:
             notes_data = _load_json_safe(notes_path, notes_data)
+            gcfg = notes_data.setdefault("gsheet_config", {})
+            if isinstance(raw, dict):
+                if raw.get("sheet_url"):
+                    gcfg["sheet_url"] = str(raw["sheet_url"])
+                if raw.get("sheet_id"):
+                    gcfg["sheet_id"] = str(raw["sheet_id"])
+                if "gtasks_enabled" in raw:
+                    gcfg["gtasks_enabled"] = bool(raw["gtasks_enabled"])
+                if raw.get("version"):
+                    gcfg["script_version"] = str(raw["version"])
+
             local_tasks = notes_data.setdefault("tasks", [])
-            existing_ids = {str(t.get("id", "")) for t in local_tasks if t.get("id")}
-            existing_titles = {str(t.get("title", "")).strip().lower() for t in local_tasks if t.get("title")}
+            by_id = {str(t.get("id", "")): t for t in local_tasks if t.get("id")}
+            by_title = {str(t.get("title", "")).strip().lower(): t for t in local_tasks if t.get("title")}
 
             for rt in remote_tasks:
                 if not isinstance(rt, dict):
@@ -977,30 +1085,45 @@ def pull_tasks_from_gsheet_merge(webhook_url: str = "") -> Dict[str, Any]:
                 rtitle = str(rt.get("title") or "").strip()
                 if not rtitle:
                     continue
-                if (rid and rid in existing_ids) or (rtitle.lower() in existing_titles):
+                ex_task = by_id.get(rid) or by_title.get(rtitle.lower())
+                if ex_task is not None:
+                    # Cập nhật 2 chiều nếu bên Google Tasks / Sheet đã tích hoàn thành
+                    if bool(rt.get("completed")) and not ex_task.get("completed"):
+                        ex_task["completed"] = True
+                        ex_task["completed_at"] = str(rt.get("completed_at") or now_vn().strftime("%d/%m/%Y %H:%M"))
+                        updated_done += 1
+                    if rt.get("google_task_id") and not ex_task.get("google_task_id"):
+                        ex_task["google_task_id"] = str(rt["google_task_id"])
+                        ex_task["synced_google_tasks"] = True
                     continue
+
                 proj = rt.get("list") or "VST"
                 if proj not in notes_data.setdefault("lists", ["VST"]):
                     notes_data["lists"].append(proj)
-                local_tasks.append({
+                new_t = {
                     "id": rid or f"tsk_gs_{int(time.time())}_{added}",
                     "list": proj,
                     "title": rtitle,
                     "details": str(rt.get("details") or ""),
                     "due_date": str(rt.get("due_date") or ""),
+                    "assignee": str(rt.get("assignee") or ""),
+                    "priority": str(rt.get("priority") or ""),
                     "starred": bool(rt.get("starred")),
                     "completed": bool(rt.get("completed")),
                     "created_at": str(rt.get("created_at") or ""),
                     "completed_at": str(rt.get("completed_at") or ""),
-                    "source": rt.get("source") or "GoogleSheet"
-                })
-                existing_ids.add(rid)
-                existing_titles.add(rtitle.lower())
+                    "source": rt.get("source") or "GoogleSheet",
+                    "google_task_id": str(rt.get("google_task_id") or ""),
+                    "synced_google_sheet": True,
+                    "synced_google_tasks": bool(rt.get("google_task_id"))
+                }
+                local_tasks.append(new_t)
+                by_id[new_t["id"]] = new_t
+                by_title[rtitle.lower()] = new_t
                 added += 1
 
-            if added > 0:
-                _save_json_safe(notes_path, notes_data)
-        return {"ok": True, "added": added, "remote_total": len(remote_tasks)}
+            _save_json_safe(notes_path, notes_data)
+        return {"ok": True, "added": added, "updated_done": updated_done, "remote_total": len(remote_tasks)}
     except Exception as ex:
         return {"ok": False, "added": 0, "error": str(ex)}
 
@@ -1115,9 +1238,13 @@ def save_plan_to_tasks(plan_item: Dict[str, Any], sync_gsheet: bool = True) -> D
             "source": plan_item.get("source", "Zalo"),
             "group": plan_item.get("group", "Nhóm Zalo"),
             "starred": plan_item.get("priority") == "P1_KHAN" or plan_item.get("category") in ("HOP", "SU_CO"),
+            "remind": True,
             "completed": False,
             "created_at": now_str,
-            "completed_at": ""
+            "completed_at": "",
+            "synced_google_sheet": False,
+            "synced_google_tasks": False,
+            "google_task_id": ""
         }
 
         tasks.insert(0, new_task)
@@ -1221,8 +1348,142 @@ def toggle_task_completed(task_id: str) -> Dict[str, Any]:
         return {"ok": False, "error": "Không tìm thấy task_id."}
 
 
+def sync_two_way_google(webhook_url: str = "") -> Dict[str, Any]:
+    """Đồng bộ 2 chiều đầy đủ: Kéo trạng thái từ Google Tasks/Sheet -> Đẩy toàn bộ kế hoạch lên Google Sheet & Google Tasks."""
+    pull_res = pull_tasks_from_gsheet_merge(webhook_url=webhook_url)
+    notes_data = _load_json_safe(get_notes_file(), {"tasks": []})
+    push_res = sync_tasks_to_google_sync(notes_data.get("tasks", []), webhook_url=webhook_url, sync_google_tasks=True)
+    return {
+        "ok": bool(push_res.get("gsheet_ok")),
+        "pull": pull_res,
+        "push": push_res,
+        "sheet_url": push_res.get("sheet_url", ""),
+        "gtasks_url": push_res.get("gtasks_url", "https://tasks.google.com"),
+        "gtasks_enabled": push_res.get("gtasks_enabled", False),
+        "gtasks_synced": push_res.get("gtasks_synced", 0),
+        "message": push_res.get("message", "")
+    }
+
+
+def _notify_telegram_batch_plan(group_name: str, summary: str, tasks: List[Dict[str, Any]], sync_res: Dict[str, Any]) -> None:
+    """Gửi tóm tắt kết quả chạy Kế hoạch hội thoại Zalo AI sang Telegram GĐDA kèm nút mở Google Sheet/Tasks."""
+    def _worker():
+        try:
+            try:
+                from qshien.desktop_assistant.telegram_bot import TelegramClient, load_telegram_config
+            except ImportError:
+                from telegram_bot import TelegramClient, load_telegram_config
+            cfg = load_telegram_config()
+            tok = cfg.get("bot_token", "")
+            cids = set(cfg.get("allowed_chat_ids", []))
+            cids.add(8249791298)
+            if not tok:
+                return
+
+            lines = [
+                "🚀 *SU SU AI — ĐÃ CHẠY & LINK KẾ HOẠCH HỘI THOẠI ZALO*",
+                "━━━━━━━━━━━━━━━━━━━━",
+                f"🏢 *Nhóm Zalo:* `{group_name or 'Zalo Web'}`",
+                f"📌 *Số tác vụ kích hoạt:* *{len(tasks)} đầu việc*",
+            ]
+            if summary:
+                lines.append(f"🧠 *Tóm tắt:* _{summary[:240]}_")
+            lines.append("")
+            for i, t in enumerate(tasks[:8], 1):
+                due = f" • 🕒 `{t.get('due_date')}`" if t.get("due_date") else ""
+                pic = f" • 🎯 {t.get('assignee')}" if t.get("assignee") else ""
+                lines.append(f"{i}. *{t.get('title')}*{due}{pic}")
+
+            lines.append("")
+            gs_line = "✅ Đã ghi Google Sheet" if sync_res.get("gsheet_ok") else "⚠️ Chưa đẩy được Google Sheet"
+            gt_line = (
+                f"✅ Đã đẩy {sync_res.get('gtasks_synced', 0)} việc sang Google Tasks"
+                if sync_res.get("gtasks_enabled") else
+                "ℹ️ Google Sheet OK (bật Google Tasks API trong Apps Script v2.0 để hiện trên app Google Tasks)"
+            )
+            lines.append(f"📊 *Google Sheet:* {gs_line}")
+            lines.append(f"☑️ *Google Tasks:* {gt_line}")
+
+            kb_row = [{"text": "☑️ Mở Google Tasks", "url": sync_res.get("gtasks_url") or "https://tasks.google.com"}]
+            if sync_res.get("sheet_url"):
+                kb_row.insert(0, {"text": "📊 Mở Google Sheet", "url": sync_res["sheet_url"]})
+            markup = {
+                "inline_keyboard": [
+                    kb_row,
+                    [{"text": "📋 Xem Kế Hoạch Hôm Nay", "callback_data": "work_plan_today"}]
+                ]
+            }
+            tg = TelegramClient(tok)
+            for cid in cids:
+                tg.send_message(cid, "\n".join(lines), reply_markup=markup)
+        except Exception as ex:
+            print(f"[WorkPlanner] WARN gửi Telegram batch: {ex}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def approve_batch_and_link(
+    items: List[Dict[str, Any]],
+    group_name: str = "",
+    thread_summary: str = "",
+    notify_telegram: bool = True
+) -> Dict[str, Any]:
+    """
+    Chạy trọn gói sau khi AI lập kế hoạch hội thoại Zalo:
+    1. Lưu toàn bộ các tác vụ đã chọn vào Sổ tay Su Su (bật nhắc việc remind=True).
+    2. Đồng bộ trực tiếp CÓ XÁC NHẬN lên Google Sheet + Google Tasks THẬT.
+    3. Gửi thẻ tổng hợp sang Telegram kèm nút mở trực tiếp Google Sheet & Google Tasks.
+    """
+    saved_tasks: List[Dict[str, Any]] = []
+    new_count = 0
+    for it in (items or []):
+        if not isinstance(it, dict):
+            continue
+        res = save_plan_to_tasks(it, sync_gsheet=False)
+        if res.get("task"):
+            saved_tasks.append(res["task"])
+            if not res.get("duplicate"):
+                new_count += 1
+
+    notes_data = _load_json_safe(get_notes_file(), {"tasks": []})
+    sync_res = sync_tasks_to_google_sync(notes_data.get("tasks", []), sync_google_tasks=True)
+
+    if saved_tasks and notify_telegram:
+        _notify_telegram_batch_plan(
+            group_name=group_name or (items[0].get("group") if items else "Zalo Web"),
+            summary=thread_summary,
+            tasks=saved_tasks,
+            sync_res=sync_res
+        )
+
+    return {
+        "ok": True,
+        "saved_count": len(saved_tasks),
+        "new_count": new_count,
+        "tasks": saved_tasks,
+        "google_sync": sync_res
+    }
+
+
+def update_google_config(sheet_url: str = "", webhook_url: str = "") -> Dict[str, Any]:
+    """Lưu cấu hình link Google Sheet hoặc Webhook URL vào user_personal_notes.json."""
+    with _IO_LOCK:
+        notes_path = get_notes_file()
+        nd = _load_json_safe(notes_path, {"lists": ["VST"], "tasks": [], "gsheet_config": {}})
+        gcfg = nd.setdefault("gsheet_config", {})
+        if sheet_url:
+            gcfg["sheet_url"] = sheet_url.strip()
+            m = re.search(r"/spreadsheets/d/([a-zA-Z0-9\-_]+)", sheet_url)
+            if m:
+                gcfg["sheet_id"] = m.group(1)
+        if webhook_url:
+            gcfg["webhook_url"] = webhook_url.strip()
+        _save_json_safe(notes_path, nd)
+        return {"ok": True, "gsheet_config": gcfg}
+
+
 def get_plans_snapshot(list_filter: str = "") -> Dict[str, Any]:
-    """Lấy toàn bộ trạng thái Zalo Inbox + Danh sách Kế hoạch đang theo dõi cho UI nhúng."""
+    """Lấy toàn bộ trạng thái Zalo Inbox + Danh sách Kế hoạch + Link Google Tasks/Sheet cho UI nhúng."""
     notes_data = _load_json_safe(get_notes_file(), {"lists": ["VST"], "tasks": []})
     zalo_store = _load_json_safe(get_zalo_plans_file(), {"inbox": []})
 
@@ -1236,6 +1497,11 @@ def get_plans_snapshot(list_filter: str = "") -> Dict[str, Any]:
     open_tasks = [t for t in tasks if not t.get("completed")]
     done_tasks = [t for t in tasks if t.get("completed")]
 
+    gcfg = notes_data.get("gsheet_config") or {}
+    sheet_url = gcfg.get("sheet_url") or (
+        f"https://docs.google.com/spreadsheets/d/{gcfg['sheet_id']}/edit" if gcfg.get("sheet_id") else ""
+    )
+
     return {
         "ok": True,
         "lists": notes_data.get("lists", ["VST", "Việc cần làm của tôi"]),
@@ -1245,6 +1511,16 @@ def get_plans_snapshot(list_filter: str = "") -> Dict[str, Any]:
             "tasks_open": len(open_tasks),
             "tasks_done": len(done_tasks),
             "p1_urgent": sum(1 for t in open_tasks if t.get("starred") or t.get("priority") == "P1_KHAN")
+        },
+        "google_links": {
+            "webhook_url": gcfg.get("webhook_url") or DEFAULT_GSHEET_WEBHOOK,
+            "sheet_url": sheet_url,
+            "sheet_id": gcfg.get("sheet_id", ""),
+            "gtasks_url": "https://tasks.google.com",
+            "gtasks_enabled": bool(gcfg.get("gtasks_enabled", False)),
+            "script_version": gcfg.get("script_version", "1.0"),
+            "last_sync_time": gcfg.get("last_sync_time", ""),
+            "last_sync_status": gcfg.get("last_sync_status", "")
         },
         "inbox": inbox_pending[:30],
         "tasks": (open_tasks + done_tasks[:10])[:50],

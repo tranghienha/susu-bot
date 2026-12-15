@@ -400,20 +400,28 @@ async def api_analyze_message(request: Request):
 
 @app.post("/api/analyze-thread")
 async def api_analyze_thread(request: Request):
-    """Phân tích AI cả chuỗi hội thoại Zalo (tối đa 40 tin nhắn) thành Action Plan."""
+    """Phân tích AI cả chuỗi hội thoại Zalo (tối đa 40 tin nhắn) thành Action Plan; hỗ trợ tự chạy & link Google Tasks + Sheet."""
     try:
         body = await request.json()
         wp = _import_work_planner()
         group = str(body.get("group") or "Nhóm Zalo").strip()
         messages = body.get("messages") or []
         use_ai = bool(body.get("useAi", True))
+        auto_run = bool(body.get("autoRunAndLink", False))
 
         res = wp.analyze_conversation_thread(group_name=group, messages=messages, use_ai=use_ai)
         saved_items = []
         for it in res.get("items", []):
-            box = wp.add_to_zalo_inbox(it, status="inbox")
+            box = wp.add_to_zalo_inbox(it, status="planned" if auto_run else "inbox")
             saved_items.append(box["item"])
         res["items"] = saved_items
+        if auto_run and saved_items:
+            res["execution"] = wp.approve_batch_and_link(
+                saved_items,
+                group_name=group,
+                thread_summary=res.get("thread_summary", ""),
+                notify_telegram=True
+            )
         return res
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -476,22 +484,40 @@ async def api_approve_plan(request: Request):
 
 @app.post("/api/plans/approve-batch")
 async def api_approve_batch(request: Request):
-    """Lưu hàng loạt các đầu việc được chọn sau khi Quét Hội Thoại AI."""
+    """Lưu & chạy hàng loạt các đầu việc sau khi Quét Hội Thoại AI + đồng bộ xác nhận Google Tasks & Google Sheet."""
     try:
         body = await request.json()
         wp = _import_work_planner()
-        items = body.get("items") or []
-        created = []
-        for it in items:
-            if isinstance(it, dict):
-                r = wp.save_plan_to_tasks(it, sync_gsheet=False)
-                if r.get("task"):
-                    created.append(r["task"])
-        if created:
-            nd = wp._load_json_safe(wp.get_notes_file(), {})
-            wh = nd.get("gsheet_config", {}).get("webhook_url") or wp.DEFAULT_GSHEET_WEBHOOK
-            wp.sync_tasks_to_gsheet_async(nd.get("tasks", []), wh)
-        return {"ok": True, "saved_count": len(created), "tasks": created}
+        return wp.approve_batch_and_link(
+            items=body.get("items") or [],
+            group_name=str(body.get("group") or ""),
+            thread_summary=str(body.get("thread_summary") or ""),
+            notify_telegram=bool(body.get("notify_telegram", True))
+        )
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/plans/sync-google")
+async def api_sync_google():
+    """Đồng bộ 2 chiều ngay lập tức giữa Su Su <-> Google Sheet <-> Google Tasks."""
+    try:
+        wp = _import_work_planner()
+        return wp.sync_two_way_google()
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/plans/config-google")
+async def api_config_google(request: Request):
+    """Lưu URL Google Sheet hoặc Apps Script Webhook."""
+    try:
+        body = await request.json()
+        wp = _import_work_planner()
+        return wp.update_google_config(
+            sheet_url=str(body.get("sheet_url") or ""),
+            webhook_url=str(body.get("webhook_url") or "")
+        )
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
