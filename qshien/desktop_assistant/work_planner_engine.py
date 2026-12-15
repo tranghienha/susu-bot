@@ -854,20 +854,30 @@ def analyze_conversation_thread(
     group_name: str,
     messages: List[Dict[str, str]],
     use_ai: bool = True,
-    max_messages: int = 1000
+    max_messages: int = 1000,
+    progress_cb: Optional[Any] = None
 ) -> Dict[str, Any]:
     """
     Đọc chuỗi hội thoại Zalo quy mô lớn (lên tới 1.000+ tin nhắn) và lập Bảng Kế Hoạch Hành Động.
     - <= 120 tin sau lọc rác: gọi trực tiếp 1 lượt Gemini Flash Lite (tối đa 15 đầu việc).
     - > 120 tin sau lọc rác (VD: 200-1.000 tin): chạy kiến trúc Map-Reduce song song (ThreadPoolExecutor 4 luồng)
       rồi tổng hợp khử trùng lặp, đối chiếu trạng thái mới nhất (tối đa 25 đầu việc).
-    - Tự động fallback sang Rule Engine nếu offline/lỗi API.
+    - Hỗ trợ progress_cb(stage, detail, pct) để báo tiến độ trực tiếp về giao diện Zalo Web.
     """
+    def _emit(stage: str, detail: str, pct: int) -> None:
+        if progress_cb:
+            try:
+                progress_cb(stage, detail, pct)
+            except Exception:
+                pass
+
+    group_name = re.sub(r"[\u00a0\s]+", " ", str(group_name or "Nhóm Zalo")).strip()
     now = now_vn()
     today_str = now.strftime("%d/%m/%Y (%A)")
     cap = max(30, min(int(max_messages or 1000), 1500))
     raw_slice = (messages or [])[-cap:]
     raw_count = len(raw_slice)
+    _emit("filtering", f"Đang lọc rác & khử trùng lặp trên {raw_count} tin nhắn...", 10)
 
     # Khử trùng lặp và lọc rác giữ nguyên thứ tự thời gian (cũ -> mới)
     clean_msgs: List[Dict[str, str]] = []
@@ -911,6 +921,7 @@ def analyze_conversation_thread(
     if use_ai:
         CHUNK_SIZE = 120
         if len(clean_msgs) <= CHUNK_SIZE:
+            _emit("ai_single", f"Đang phân tích {len(clean_msgs)} tin công việc bằng Gemini 3.1 Flash Lite...", 35)
             ai_res = _analyze_chunk_with_gemini(
                 group_name=group_name,
                 chunk_msgs=clean_msgs,
@@ -946,6 +957,8 @@ def analyze_conversation_thread(
 
             total_chunks = len(chunks)
             chunk_outputs: Dict[int, Dict[str, Any]] = {}
+            completed_chunks = 0
+            _emit("ai_map", f"Bắt đầu AI Map song song {total_chunks} lô ({len(clean_msgs)}/{raw_count} tin có nghĩa)...", 20)
 
             with ThreadPoolExecutor(max_workers=min(4, total_chunks)) as pool:
                 future_map = {
@@ -963,6 +976,9 @@ def analyze_conversation_thread(
                 }
                 for fut in as_completed(future_map):
                     idx = future_map[fut]
+                    completed_chunks += 1
+                    pct_now = 20 + int((completed_chunks / total_chunks) * 52)
+                    _emit("ai_map", f"AI Map hoàn tất lô {completed_chunks}/{total_chunks} ({len(clean_msgs)} tin có nghĩa)...", pct_now)
                     try:
                         out = fut.result()
                         if out and isinstance(out, dict):
@@ -971,6 +987,7 @@ def analyze_conversation_thread(
                         print(f"[WorkPlanner Map Chunk {idx+1} Error] {ex_ch}")
 
             if chunk_outputs:
+                _emit("ai_reduce", f"AI Reduce đang tổng hợp & khử trùng lặp từ {total_chunks} lô...", 76)
                 ordered_summaries = []
                 candidate_items = []
                 for idx in sorted(chunk_outputs.keys()):
@@ -1817,6 +1834,109 @@ def format_work_plan_telegram(plan_item: Dict[str, Any], auto_saved: bool = Fals
         {"text": "💬 Mở Zalo Web", "url": "https://chat.zalo.me"}
     ])
     return "\n".join(lines), {"inline_keyboard": buttons}
+
+
+# =============================================================================
+# ASYNC JOB RUNNER (CHỐNG TIMEOUT CHROME MV3 30S KHI ĐỌC 1.000 TIN & ĐỒNG BỘ GOOGLE)
+# =============================================================================
+
+_ASYNC_JOBS: Dict[str, Dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+
+
+def start_thread_analysis_job(
+    group_name: str,
+    messages: List[Dict[str, str]],
+    use_ai: bool = True,
+    auto_run: bool = True,
+    max_messages: int = 1000,
+    on_complete_cb: Optional[Any] = None
+) -> Dict[str, Any]:
+    """Khởi chạy tác vụ phân tích AI (tối đa 1.000 tin) + tự đồng bộ Google ở luồng nền, trả ngay job_id."""
+    clean_group = re.sub(r"[\u00a0\s]+", " ", str(group_name or "Nhóm Zalo")).strip()
+    job_id = f"job_{int(time.time() * 1000)}_{hashlib.md5(clean_group.encode('utf-8')).hexdigest()[:6]}"
+
+    with _JOBS_LOCK:
+        # Dọn giữ tối đa 20 job gần nhất
+        if len(_ASYNC_JOBS) > 20:
+            oldest_keys = sorted(_ASYNC_JOBS.keys())[:-15]
+            for k in oldest_keys:
+                _ASYNC_JOBS.pop(k, None)
+        _ASYNC_JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "stage": "starting",
+            "detail": f"Đang tiếp nhận {len(messages or [])} tin nhắn từ nhóm {clean_group}...",
+            "percent": 5,
+            "group": clean_group,
+            "started_at": now_vn().strftime("%H:%M:%S"),
+            "result": None,
+            "error": ""
+        }
+
+    def _update(stage: str, detail: str, pct: int) -> None:
+        with _JOBS_LOCK:
+            if job_id in _ASYNC_JOBS:
+                _ASYNC_JOBS[job_id]["stage"] = stage
+                _ASYNC_JOBS[job_id]["detail"] = detail
+                _ASYNC_JOBS[job_id]["percent"] = pct
+
+    def _worker() -> None:
+        try:
+            res = analyze_conversation_thread(
+                group_name=clean_group,
+                messages=messages,
+                use_ai=use_ai,
+                max_messages=max_messages,
+                progress_cb=_update
+            )
+            saved_items = []
+            for it in res.get("items", []):
+                box = add_to_zalo_inbox(it, status="planned" if auto_run else "inbox")
+                saved_items.append(box["item"])
+            res["items"] = saved_items
+
+            if auto_run and saved_items:
+                _update("syncing_google", f"Đang chạy {len(saved_items)} tác vụ & đẩy lên Google Sheet + Google Tasks...", 88)
+                res["execution"] = approve_batch_and_link(
+                    saved_items,
+                    group_name=clean_group,
+                    thread_summary=res.get("thread_summary", ""),
+                    notify_telegram=True
+                )
+
+            with _JOBS_LOCK:
+                if job_id in _ASYNC_JOBS:
+                    _ASYNC_JOBS[job_id]["status"] = "done"
+                    _ASYNC_JOBS[job_id]["stage"] = "done"
+                    _ASYNC_JOBS[job_id]["percent"] = 100
+                    _ASYNC_JOBS[job_id]["detail"] = f"Hoàn tất phân tích {res.get('raw_messages', 0)} tin nhắn!"
+                    _ASYNC_JOBS[job_id]["result"] = res
+
+            if on_complete_cb:
+                try:
+                    on_complete_cb()
+                except Exception:
+                    pass
+        except Exception as ex:
+            with _JOBS_LOCK:
+                if job_id in _ASYNC_JOBS:
+                    _ASYNC_JOBS[job_id]["status"] = "error"
+                    _ASYNC_JOBS[job_id]["stage"] = "error"
+                    _ASYNC_JOBS[job_id]["error"] = str(ex)
+                    _ASYNC_JOBS[job_id]["detail"] = f"Lỗi phân tích: {ex}"
+
+    threading.Thread(target=_worker, daemon=True, name=f"SuSuJob-{job_id}").start()
+    return {"ok": True, "job_id": job_id, "status": "running"}
+
+
+def get_thread_analysis_job(job_id: str) -> Dict[str, Any]:
+    """Lấy trạng thái và kết quả của Async Job phân tích hội thoại."""
+    with _JOBS_LOCK:
+        job = _ASYNC_JOBS.get(job_id)
+        if not job:
+            return {"ok": False, "status": "not_found", "error": "Không tìm thấy tiến trình phân tích (có thể máy chủ vừa khởi động lại)."}
+        return {"ok": True, **job}
 
 
 if __name__ == "__main__":

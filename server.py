@@ -398,6 +398,34 @@ async def api_analyze_message(request: Request):
         return {"ok": False, "error": str(e)}
 
 
+@app.post("/api/analyze-thread-start")
+async def api_analyze_thread_start(request: Request):
+    """Khởi chạy Async Job phân tích AI (tối đa 1.000 tin) + tự link Google Tasks/Sheet, trả ngay job_id chống timeout Chrome MV3."""
+    try:
+        body = await request.json()
+        wp = _import_work_planner()
+        return wp.start_thread_analysis_job(
+            group_name=str(body.get("group") or "Nhóm Zalo").strip(),
+            messages=body.get("messages") or [],
+            use_ai=bool(body.get("useAi", True)),
+            auto_run=bool(body.get("autoRunAndLink", True)),
+            max_messages=int(body.get("maxMessages") or 1000)
+        )
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/api/analyze-thread-status")
+async def api_analyze_thread_status(request: Request):
+    """Kiểm tra tiến độ và lấy kết quả Async Job phân tích AI."""
+    try:
+        wp = _import_work_planner()
+        job_id = request.query_params.get("job_id", "")
+        return wp.get_thread_analysis_job(job_id)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 @app.post("/api/analyze-thread")
 async def api_analyze_thread(request: Request):
     """Phân tích AI cả chuỗi hội thoại Zalo (lên tới 1.000 tin nhắn Map-Reduce) thành Action Plan; hỗ trợ tự chạy & link Google Tasks + Sheet."""
