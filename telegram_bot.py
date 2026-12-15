@@ -1008,11 +1008,18 @@ class SuSuTelegramBot:
 
     def handle_tasks(self, chat_id: int):
         """Xem danh sách công việc G-Tasks / Sổ tay chuẩn Desktop."""
-        notes_file = DATA_DIR / "user_personal_notes.json"
-        if not notes_file.exists():
-            notes_file = Path(r"C:\QS_Hien\Data\user_personal_notes.json")
-        if not notes_file.exists():
-            notes_file = Path("/app/Data/user_personal_notes.json")
+        try:
+            try:
+                from qshien.desktop_assistant.work_planner_engine import get_notes_file
+            except ImportError:
+                from work_planner_engine import get_notes_file
+            notes_file = get_notes_file()
+        except Exception:
+            notes_file = DATA_DIR / "user_personal_notes.json"
+            if not notes_file.exists():
+                notes_file = Path(r"C:\QS_Hien\Data\user_personal_notes.json")
+            if not notes_file.exists():
+                notes_file = Path("/app/Data/user_personal_notes.json")
 
         tasks = []
         if notes_file.exists():
@@ -1044,7 +1051,7 @@ class SuSuTelegramBot:
             "📋 *SỔ TAY CÔNG VIỆC G-TASKS (DỰ ÁN VST)*",
             "━━━━━━━━━━━━━━━━━━━━",
             f"📊 *Tiến độ:* Đã xong *{done_cnt}/{total}* việc (`{pct}%`) | Cần làm: *{len(pending)}* việc\n",
-            "⏳ *DANH SÁCH VIỆC CẦN LÀM:"
+            "⏳ *DANH SÁCH VIỆC CẦN LÀM:*"
         ]
 
         for idx, t in enumerate(pending[:8], 1):

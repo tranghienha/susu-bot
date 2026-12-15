@@ -36,10 +36,13 @@ if str(CURRENT_DIR) not in sys.path:
 
 def _get_data_dir() -> Path:
     candidates = [
+        Path(r"C:\QS_Hien\Data"),
         CURRENT_DIR / "Data",
         CURRENT_DIR,
         REPO_ROOT / "Data",
-        REPO_ROOT.parent / "Data"
+        REPO_ROOT.parent / "Data",
+        Path("/app/Data"),
+        Path("/app"),
     ]
     for c in candidates:
         if c.is_dir() and (c / "user_personal_notes.json").exists():
@@ -197,7 +200,7 @@ class ZaloBotEngine:
         - Chuyển tiếp & thông báo qua Telegram.
         - Trả lời các lệnh tra cứu hoặc câu hỏi của thành viên.
         """
-        message = update.get("message") or update.get("data") or {}
+        message = update.get("message") or update.get("data") or (update.get("result") or {}).get("message") or {}
         if not message:
             return {"status": "ignored", "reason": "no_message"}
 
@@ -216,8 +219,12 @@ class ZaloBotEngine:
 
         now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
 
+        # Bóc lệnh ngay cả khi người dùng tag bot ở đầu trong nhóm (VD: "@Bot Su Su QS Assistant /kehoach")
+        m_cmd = re.search(r"(/[a-z0-9_]+(?:\s+.*)?)$", text, re.IGNORECASE | re.DOTALL)
+        cmd_text = m_cmd.group(1).strip() if m_cmd else text
+        is_command = bool(m_cmd) or text.startswith("/")
+
         # 1. PHÂN TÍCH TIN NHẮN CÔNG VIỆC (8 NHÓM XÂY DỰNG) & TỰ ĐỘNG LÊN KẾ HOẠCH
-        is_command = text.startswith("/")
         if not is_command:
             try:
                 try:
@@ -272,7 +279,7 @@ class ZaloBotEngine:
                 print(f"[ZaloBot WorkPlanner Error] {ex_wp}")
 
         # 2. XỬ LÝ CÁC LỆNH TƯƠNG TÁC (/start, /kehoach, /thammuu, /outlook, /tiendo, /tasks, /tuvi, /help)
-        t_low = text.lower()
+        t_low = cmd_text.lower()
         if t_low.startswith("/start") or t_low.startswith("/help") or t_low == "bot" or t_low == "@bot":
             msg = (
                 "🌸 *TRỢ LÝ AI SU SU 2.0 - QUẢN LÝ DỰ ÁN VIETSTAR (344 TỶ)*\n"
@@ -363,9 +370,14 @@ class ZaloBotEngine:
 
         if t_low.startswith("/tasks"):
             try:
+                try:
+                    from qshien.desktop_assistant.work_planner_engine import get_notes_file
+                except ImportError:
+                    from work_planner_engine import get_notes_file
+                nfile = get_notes_file()
                 tasks_data = {}
-                if NOTES_FILE.exists():
-                    with open(NOTES_FILE, "r", encoding="utf-8") as f:
+                if nfile.exists():
+                    with open(nfile, "r", encoding="utf-8") as f:
                         tasks_data = json.load(f)
                 tasks = tasks_data.get("tasks", [])
                 lines = [
@@ -387,7 +399,7 @@ class ZaloBotEngine:
             return {"status": "command_handled", "command": "/tasks"}
 
         if t_low.startswith("/task "):
-            content = text.split(" ", 1)[1].strip()
+            content = cmd_text.split(" ", 1)[1].strip()
             if content:
                 try:
                     try:
@@ -411,6 +423,43 @@ class ZaloBotEngine:
                     msg = f"⚠️ Lỗi lưu công việc: {e}"
                 self.client.send_message(chat_id, msg)
                 return {"status": "task_added"}
+
+        if t_low.startswith("/tiendo"):
+            try:
+                try:
+                    from qshien.desktop_assistant.project_dossier_engine import get_project_dossier_summary
+                except ImportError:
+                    from project_dossier_engine import get_project_dossier_summary
+                msg = get_project_dossier_summary()
+            except Exception:
+                try:
+                    from work_planner_engine import format_daily_work_plan_markdown
+                    msg = format_daily_work_plan_markdown("VST")
+                except Exception as e:
+                    msg = f"⚠️ Chưa tải được tiến độ dự án: {e}"
+            if len(msg) > 1800:
+                msg = msg[:1797] + "..."
+            self.client.send_message(chat_id, msg)
+            return {"status": "command_handled", "command": "/tiendo"}
+
+        if t_low.startswith("/tuvi"):
+            try:
+                try:
+                    from qshien.desktop_assistant.tuvi_holidays import get_tuvi_day_info
+                except ImportError:
+                    from tuvi_holidays import get_tuvi_day_info
+                tv = get_tuvi_day_info(offset_days=0) or {}
+                msg = (
+                    "🔮 *LỊCH VẠN NIÊN & NHỊP TỬ VI CÔNG TRƯỜNG HÔM NAY*\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    f"📅 *Lịch tiết:* {tv.get('can_chi') or tv.get('ngay_am') or 'Hôm nay'}\n"
+                    f"⏰ *Giờ hoàng đạo:* `{tv.get('gio_hoang_dao') or 'Tý, Dần, Mão, Ngọ, Mùi, Dậu'}`\n"
+                    f"💡 *Khuyến nghị:* _{tv.get('loi_khuyen') or tv.get('viec_nen_lam') or 'Thuận lợi kiểm tra hiện trường, họp chốt tiến độ.'}_"
+                )
+            except Exception as e:
+                msg = f"⚠️ Chưa tra cứu được Tử Vi hôm nay: {e}"
+            self.client.send_message(chat_id, msg)
+            return {"status": "command_handled", "command": "/tuvi"}
 
         # 3. TRẢ LỜI CÂU HỎI KỸ THUẬT / TƯ VẤN HIỆN TRƯỜNG NẾU NHẮC TỚI BOT HOẶC CHAT 1-1
         if not is_group or "su su" in t_low or "susu" in t_low or "@bot" in t_low:
