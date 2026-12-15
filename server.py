@@ -400,7 +400,7 @@ async def api_analyze_message(request: Request):
 
 @app.post("/api/analyze-thread")
 async def api_analyze_thread(request: Request):
-    """Phân tích AI cả chuỗi hội thoại Zalo (tối đa 40 tin nhắn) thành Action Plan; hỗ trợ tự chạy & link Google Tasks + Sheet."""
+    """Phân tích AI cả chuỗi hội thoại Zalo (lên tới 1.000 tin nhắn Map-Reduce) thành Action Plan; hỗ trợ tự chạy & link Google Tasks + Sheet."""
     try:
         body = await request.json()
         wp = _import_work_planner()
@@ -408,8 +408,9 @@ async def api_analyze_thread(request: Request):
         messages = body.get("messages") or []
         use_ai = bool(body.get("useAi", True))
         auto_run = bool(body.get("autoRunAndLink", False))
+        max_msgs = int(body.get("maxMessages") or 1000)
 
-        res = wp.analyze_conversation_thread(group_name=group, messages=messages, use_ai=use_ai)
+        res = wp.analyze_conversation_thread(group_name=group, messages=messages, use_ai=use_ai, max_messages=max_msgs)
         saved_items = []
         for it in res.get("items", []):
             box = wp.add_to_zalo_inbox(it, status="planned" if auto_run else "inbox")

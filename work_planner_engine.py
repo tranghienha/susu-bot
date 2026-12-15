@@ -25,6 +25,7 @@ import hashlib
 import datetime
 import threading
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -653,7 +654,7 @@ def analyze_work_message(
     }
 
 
-def _call_gemini_json(prompt: str, timeout: int = 18) -> Optional[Dict[str, Any]]:
+def _call_gemini_json(prompt: str, timeout: int = 24, max_tokens: int = 4096) -> Optional[Dict[str, Any]]:
     """Gọi nhanh Gemini 3.1 Flash Lite / 3.5 Flash Lite để trích xuất JSON kế hoạch (tự fallback key nếu 401)."""
     try:
         try:
@@ -672,7 +673,7 @@ def _call_gemini_json(prompt: str, timeout: int = 18) -> Optional[Dict[str, Any]
         "generationConfig": {
             "temperature": 0.15,
             "topP": 0.9,
-            "maxOutputTokens": 2500
+            "maxOutputTokens": max_tokens
         }
     }
 
@@ -724,58 +725,111 @@ def _call_gemini_json(prompt: str, timeout: int = 18) -> Optional[Dict[str, Any]
     return None
 
 
-def analyze_conversation_thread(
+def _normalize_ai_plan_items(
+    raw_items: List[Dict[str, Any]],
     group_name: str,
-    messages: List[Dict[str, str]],
-    use_ai: bool = True
-) -> Dict[str, Any]:
-    """
-    Đọc cả chuỗi hội thoại Zalo (15-40 tin nhắn gần nhất) và lập Bảng Kế Hoạch Hành Động.
-    Ưu tiên AI Gemini 3.1 Flash Lite để gom nhiều tin nhắn trao đổi qua lại thành đầu việc gọn gàng;
-    tự động fallback sang Rule Engine nếu offline/timeout.
-    """
+    project_hint: str,
+    total_scanned: int,
+    max_items: int = 25
+) -> List[Dict[str, Any]]:
+    """Chuẩn hóa danh sách đầu việc từ AI thành schema thống nhất của Su Su (kèm chuẩn hóa due_iso cho Google Tasks)."""
     now = now_vn()
-    today_str = now.strftime("%d/%m/%Y (%A)")
-    clean_msgs = []
-    for m in (messages or [])[-40:]:
-        txt = (m.get("text") or "").strip()
-        if not txt or is_noise_message(txt):
+    normalized: List[Dict[str, Any]] = []
+    seen_fp = set()
+
+    for it in (raw_items or [])[:max_items]:
+        if not isinstance(it, dict):
             continue
-        clean_msgs.append({
-            "sender": (m.get("sender") or "Thành viên").strip(),
-            "time": (m.get("time") or "").strip(),
-            "text": txt[:500]
+        cat = str(it.get("category") or "GIAO_VIEC").upper()
+        if cat not in WORK_CATEGORIES:
+            cat = "GIAO_VIEC"
+        cat_meta = WORK_CATEGORIES[cat]
+        pri = str(it.get("priority") or "P2_QUAN_TRONG").upper()
+        if pri not in ("P1_KHAN", "P2_QUAN_TRONG", "P3_THEO_DOI"):
+            pri = "P2_QUAN_TRONG"
+        pri_label = {
+            "P1_KHAN": "🔴 KHẨN CẤP (P1)",
+            "P2_QUAN_TRONG": "🟠 QUAN TRỌNG (P2)",
+            "P3_THEO_DOI": "🔵 THEO DÕI (P3)"
+        }[pri]
+
+        proj = str(it.get("project_list") or project_hint or "VST").strip()
+        clean_t = str(it.get("title") or "").strip()
+        if not clean_t:
+            continue
+
+        due_d = str(it.get("due_date") or "Trong tuần").strip()
+        _, parsed_iso, _ = extract_deadline(due_d, now=now)
+        due_iso = str(it.get("due_iso") or parsed_iso or now.strftime("%Y-%m-%d")).strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", due_iso):
+            due_iso = parsed_iso or now.strftime("%Y-%m-%d")
+
+        fp = hashlib.md5(f"{group_name}|{cat}|{clean_t[:45]}".lower().encode("utf-8")).hexdigest()[:12]
+        if fp in seen_fp:
+            continue
+        seen_fp.add(fp)
+
+        doc_codes = it.get("doc_codes") if isinstance(it.get("doc_codes"), list) else extract_doc_codes(f"{clean_t} {it.get('notes', '')}")
+        normalized.append({
+            "is_work_related": True,
+            "work_score": 92 if pri == "P1_KHAN" else (76 if pri == "P2_QUAN_TRONG" else 58),
+            "fingerprint": fp,
+            "category": cat,
+            "category_label": cat_meta["label"],
+            "category_icon": cat_meta["icon"],
+            "category_color": cat_meta["color"],
+            "priority": pri,
+            "priority_label": pri_label,
+            "project_list": proj,
+            "title": f"[{cat_meta['icon']} {proj}] {clean_t}",
+            "clean_title": clean_t,
+            "assignee": str(it.get("assignee") or "BCH Công trường"),
+            "due_date": due_d,
+            "due_iso": due_iso,
+            "location": str(it.get("location") or ""),
+            "doc_codes": doc_codes,
+            "suggested_steps": _suggest_steps_by_category(cat, doc_codes),
+            "raw_text": str(it.get("notes") or clean_t)[:600],
+            "group": group_name,
+            "sender": f"Hội thoại Zalo ({total_scanned} tin)",
+            "source": "Zalo AI Thread Scan",
+            "detected_at": now.strftime("%d/%m/%Y %H:%M")
         })
 
-    if not clean_msgs:
-        return {
-            "ok": True,
-            "group": group_name,
-            "engine": "none",
-            "thread_summary": "Chưa phát hiện tin nhắn công việc nào trong đoạn hội thoại này.",
-            "items": []
-        }
+    # Sắp xếp ưu tiên P1 -> P2 -> P3
+    pri_rank = {"P1_KHAN": 0, "P2_QUAN_TRONG": 1, "P3_THEO_DOI": 2}
+    normalized.sort(key=lambda x: pri_rank.get(x.get("priority", "P2_QUAN_TRONG"), 1))
+    return normalized
 
-    # Thử dùng AI Gemini gom luồng thảo luận thành Action Plan
-    if use_ai:
-        transcript = "\n".join(
-            f"- [{m['time']}] {m['sender']}: {m['text']}"
-            for m in clean_msgs[-30:]
-        )
-        project_hint = detect_project_list(group_name, transcript)
-        prompt = f"""Bạn là Su Su - Trợ lý Điều phối Dự án Xây dựng cho Giám đốc Dự án (Kỹ sư Hiền).
+
+def _analyze_chunk_with_gemini(
+    group_name: str,
+    chunk_msgs: List[Dict[str, str]],
+    chunk_idx: int,
+    total_chunks: int,
+    today_str: str,
+    project_hint: str,
+    max_items_per_chunk: int = 10
+) -> Optional[Dict[str, Any]]:
+    """Phân tích 1 lô tin nhắn (tối đa ~120 tin có nghĩa) bằng Gemini Flash Lite."""
+    transcript = "\n".join(
+        f"[{i+1}][{m['time']}] {m['sender']}: {m['text'][:320]}"
+        for i, m in enumerate(chunk_msgs)
+    )
+    chunk_tag = f"(Phần {chunk_idx}/{total_chunks} theo thứ tự thời gian từ cũ đến mới)" if total_chunks > 1 else ""
+    prompt = f"""Bạn là Su Su - Trợ lý Điều phối Dự án Xây dựng cho Giám đốc Dự án (Kỹ sư Hiền).
 Hôm nay là: {today_str}.
-Nhóm Zalo: "{group_name}" (Dự án dự đoán: {project_hint}).
+Nhóm Zalo: "{group_name}" (Dự án dự đoán: {project_hint}) {chunk_tag}.
 
-Dưới đây là các tin nhắn gần đây trong nhóm Zalo:
+Dưới đây là {len(chunk_msgs)} tin nhắn trong nhóm Zalo:
 {transcript}
 
 NHIỆM VỤ:
-Đọc kỹ toàn bộ hội thoại, BỎ QUA tin tán gẫu/chào hỏi/xác nhận rỗng, chỉ trích xuất các ĐẦU VIỆC CÔNG VIỆC CẦN LÊN KẾ HOẠCH (gom các tin trao đổi lặp lại về cùng 1 vấn đề thành 1 đầu việc dứt khoát).
+Đọc kỹ toàn bộ hội thoại, BỎ QUA tin tán gẫu/chào hỏi/xác nhận rỗng, trích xuất các ĐẦU VIỆC CÔNG VIỆC CẦN LÊN KẾ HOẠCH (gom nhiều tin trao đổi về cùng 1 chủ đề thành 1 đầu việc dứt khoát; nếu tin nhắn phía sau xác nhận đầu việc đã hoàn thành xong dứt điểm thì KHÔNG đưa vào việc cần làm nữa, chỉ nhắc ngắn trong summary).
 
 Trả về JSON THUẦN TÚY đúng cấu trúc sau:
 {{
-  "thread_summary": "Tóm tắt ngắn gọn 1-2 câu về các nội dung công việc chính trong đoạn chat",
+  "thread_summary": "Tóm tắt súc tích 2-3 câu về các nội dung công việc chính và tiến độ trong đoạn chat",
   "items": [
     {{
       "title": "Tên công việc ngắn gọn, rõ hành động (dưới 75 ký tự)",
@@ -784,66 +838,217 @@ Trả về JSON THUẦN TÚY đúng cấu trúc sau:
       "project_list": "VST | S.I.S HCM | THHP | Việc cần làm của tôi",
       "assignee": "Người/bộ phận phụ trách",
       "due_date": "Thời hạn cụ thể (VD: 14h00 16/12/2026 hoặc Hôm nay 15/12)",
+      "due_iso": "YYYY-MM-DD (nếu xác định được, không rõ để rỗng)",
       "location": "Khu vực/hạng mục nếu có",
       "doc_codes": ["Mã hồ sơ nếu có"],
-      "notes": "Ghi chú chi tiết, căn cứ trao đổi và hành động cần làm"
+      "notes": "Ghi chú chi tiết, căn cứ trao đổi, diễn biến mới nhất và hành động cần làm"
     }}
   ]
 }}
-Chỉ tối đa 8 đầu việc quan trọng nhất. Nếu hoàn toàn không có công việc nào thì trả về "items": []."""
+Tối đa {max_items_per_chunk} đầu việc quan trọng nhất. Nếu không có việc nào thì trả về "items": []."""
 
-        ai_res = _call_gemini_json(prompt, timeout=16)
-        if ai_res and isinstance(ai_res.get("items"), list):
-            normalized_items = []
-            for idx, it in enumerate(ai_res["items"][:8]):
-                cat = str(it.get("category") or "GIAO_VIEC").upper()
-                if cat not in WORK_CATEGORIES:
-                    cat = "GIAO_VIEC"
-                cat_meta = WORK_CATEGORIES[cat]
-                pri = str(it.get("priority") or "P2_QUAN_TRONG").upper()
-                if pri not in ("P1_KHAN", "P2_QUAN_TRONG", "P3_THEO_DOI"):
-                    pri = "P2_QUAN_TRONG"
-                pri_label = {"P1_KHAN": "🔴 KHẨN CẤP (P1)", "P2_QUAN_TRONG": "🟠 QUAN TRỌNG (P2)", "P3_THEO_DOI": "🔵 THEO DÕI (P3)"}[pri]
-                proj = it.get("project_list") or project_hint
-                clean_t = str(it.get("title") or "").strip()
-                if not clean_t:
-                    continue
-                due_d = str(it.get("due_date") or "Trong tuần").strip()
-                fp = hashlib.md5(f"{group_name}|{cat}|{clean_t[:45]}".lower().encode("utf-8")).hexdigest()[:12]
-                normalized_items.append({
-                    "is_work_related": True,
-                    "work_score": 90 if pri == "P1_KHAN" else (75 if pri == "P2_QUAN_TRONG" else 55),
-                    "fingerprint": fp,
-                    "category": cat,
-                    "category_label": cat_meta["label"],
-                    "category_icon": cat_meta["icon"],
-                    "category_color": cat_meta["color"],
-                    "priority": pri,
-                    "priority_label": pri_label,
-                    "project_list": proj,
-                    "title": f"[{cat_meta['icon']} {proj}] {clean_t}",
-                    "clean_title": clean_t,
-                    "assignee": str(it.get("assignee") or "BCH Công trường"),
-                    "due_date": due_d,
-                    "due_iso": now.strftime("%Y-%m-%d"),
-                    "location": str(it.get("location") or ""),
-                    "doc_codes": it.get("doc_codes") if isinstance(it.get("doc_codes"), list) else [],
-                    "suggested_steps": _suggest_steps_by_category(cat, it.get("doc_codes") or []),
-                    "raw_text": str(it.get("notes") or clean_t),
+    return _call_gemini_json(prompt, timeout=24, max_tokens=4096)
+
+
+def analyze_conversation_thread(
+    group_name: str,
+    messages: List[Dict[str, str]],
+    use_ai: bool = True,
+    max_messages: int = 1000
+) -> Dict[str, Any]:
+    """
+    Đọc chuỗi hội thoại Zalo quy mô lớn (lên tới 1.000+ tin nhắn) và lập Bảng Kế Hoạch Hành Động.
+    - <= 120 tin sau lọc rác: gọi trực tiếp 1 lượt Gemini Flash Lite (tối đa 15 đầu việc).
+    - > 120 tin sau lọc rác (VD: 200-1.000 tin): chạy kiến trúc Map-Reduce song song (ThreadPoolExecutor 4 luồng)
+      rồi tổng hợp khử trùng lặp, đối chiếu trạng thái mới nhất (tối đa 25 đầu việc).
+    - Tự động fallback sang Rule Engine nếu offline/lỗi API.
+    """
+    now = now_vn()
+    today_str = now.strftime("%d/%m/%Y (%A)")
+    cap = max(30, min(int(max_messages or 1000), 1500))
+    raw_slice = (messages or [])[-cap:]
+    raw_count = len(raw_slice)
+
+    # Khử trùng lặp và lọc rác giữ nguyên thứ tự thời gian (cũ -> mới)
+    clean_msgs: List[Dict[str, str]] = []
+    seen_keys = set()
+    for m in raw_slice:
+        if not isinstance(m, dict):
+            continue
+        txt = (m.get("text") or "").strip()
+        if not txt or is_noise_message(txt):
+            continue
+        sender = (m.get("sender") or "Thành viên").strip()
+        t_str = (m.get("time") or "").strip()
+        dedup_k = f"{sender}|{t_str}|{txt[:80]}".lower()
+        if dedup_k in seen_keys:
+            continue
+        seen_keys.add(dedup_k)
+        clean_msgs.append({
+            "sender": sender,
+            "time": t_str,
+            "text": txt[:450]
+        })
+
+    if not clean_msgs:
+        return {
+            "ok": True,
+            "group": group_name,
+            "engine": "none",
+            "raw_messages": raw_count,
+            "scanned_messages": 0,
+            "chunks_processed": 0,
+            "thread_summary": f"Đã đọc {raw_count} tin nhắn nhưng không phát hiện nội dung công việc nào cần lập kế hoạch.",
+            "items": []
+        }
+
+    sample_text = " ".join(m["text"] for m in clean_msgs[-40:])
+    project_hint = detect_project_list(group_name, sample_text)
+
+    # =========================================================================
+    # CHẾ ĐỘ AI GEMINI: SINGLE-PASS (<=120 tin) HOẶC MAP-REDUCE SONG SONG (<=1000+ tin)
+    # =========================================================================
+    if use_ai:
+        CHUNK_SIZE = 120
+        if len(clean_msgs) <= CHUNK_SIZE:
+            ai_res = _analyze_chunk_with_gemini(
+                group_name=group_name,
+                chunk_msgs=clean_msgs,
+                chunk_idx=1,
+                total_chunks=1,
+                today_str=today_str,
+                project_hint=project_hint,
+                max_items_per_chunk=15
+            )
+            if ai_res and isinstance(ai_res.get("items"), list):
+                norm_items = _normalize_ai_plan_items(
+                    ai_res["items"], group_name, project_hint, raw_count, max_items=15
+                )
+                return {
+                    "ok": True,
                     "group": group_name,
-                    "sender": f"Hội thoại Zalo ({len(clean_msgs)} tin)",
-                    "source": "Zalo AI Thread Scan",
-                    "detected_at": now.strftime("%d/%m/%Y %H:%M")
-                })
+                    "engine": "gemini-ai",
+                    "raw_messages": raw_count,
+                    "scanned_messages": len(clean_msgs),
+                    "chunks_processed": 1,
+                    "thread_summary": str(ai_res.get("thread_summary") or f"Đã phân tích {raw_count} tin nhắn ({len(clean_msgs)} tin công việc) từ nhóm {group_name}."),
+                    "items": norm_items
+                }
+        else:
+            # PHA MAP: Chia tối đa 9 lô (mỗi lô ~120 tin có nghĩa), chạy song song 4 luồng
+            chunks: List[List[Dict[str, str]]] = [
+                clean_msgs[i:i + CHUNK_SIZE] for i in range(0, len(clean_msgs), CHUNK_SIZE)
+            ]
+            if len(chunks) > 9:
+                # Nếu quá nhiều lô, tăng kích thước lô để giữ <= 9 lượt gọi
+                dyn_size = (len(clean_msgs) + 8) // 9
+                chunks = [clean_msgs[i:i + dyn_size] for i in range(0, len(clean_msgs), dyn_size)]
 
-            return {
-                "ok": True,
-                "group": group_name,
-                "engine": "gemini-ai",
-                "scanned_messages": len(clean_msgs),
-                "thread_summary": str(ai_res.get("thread_summary") or f"Đã trích xuất {len(normalized_items)} đầu việc từ nhóm {group_name}."),
-                "items": normalized_items
-            }
+            total_chunks = len(chunks)
+            chunk_outputs: Dict[int, Dict[str, Any]] = {}
+
+            with ThreadPoolExecutor(max_workers=min(4, total_chunks)) as pool:
+                future_map = {
+                    pool.submit(
+                        _analyze_chunk_with_gemini,
+                        group_name,
+                        ch,
+                        idx + 1,
+                        total_chunks,
+                        today_str,
+                        project_hint,
+                        8
+                    ): idx
+                    for idx, ch in enumerate(chunks)
+                }
+                for fut in as_completed(future_map):
+                    idx = future_map[fut]
+                    try:
+                        out = fut.result()
+                        if out and isinstance(out, dict):
+                            chunk_outputs[idx] = out
+                    except Exception as ex_ch:
+                        print(f"[WorkPlanner Map Chunk {idx+1} Error] {ex_ch}")
+
+            if chunk_outputs:
+                ordered_summaries = []
+                candidate_items = []
+                for idx in sorted(chunk_outputs.keys()):
+                    co = chunk_outputs[idx]
+                    sm = str(co.get("thread_summary") or "").strip()
+                    if sm:
+                        ordered_summaries.append(f"Giai đoạn {idx+1}/{total_chunks}: {sm}")
+                    for it in (co.get("items") or []):
+                        if isinstance(it, dict):
+                            it_copy = dict(it)
+                            it_copy["_stage"] = f"{idx+1}/{total_chunks}"
+                            candidate_items.append(it_copy)
+
+                # PHA REDUCE: Tổng hợp, khử trùng lặp, đối soát tiến độ mới nhất thành 1 Kế hoạch tổng thể
+                reduce_prompt = f"""Bạn là Su Su - Trợ lý Điều phối Cấp Cao cho Giám đốc Dự án Xây dựng (Kỹ sư Hiền).
+Hôm nay là: {today_str}.
+Nhóm Zalo: "{group_name}" (Dự án: {project_hint}).
+Hệ thống vừa đọc tổng cộng {raw_count} tin nhắn lịch sử ({len(clean_msgs)} tin có nội dung, chia thành {total_chunks} giai đoạn từ cũ đến mới).
+
+TÓM TẮT CÁC GIAI ĐOẠN (từ cũ nhất -> mới nhất):
+{chr(10).join(ordered_summaries)}
+
+DANH SÁCH CÁC ĐẦU VIỆC ỨNG VIÊN TRÍCH TỪ CÁC GIAI ĐOẠN:
+{json.dumps(candidate_items, ensure_ascii=False)}
+
+NHIỆM VỤ TỔNG HỢP (REDUCE):
+1. Hợp nhất các đầu việc trùng chủ đề/cùng mã hồ sơ thành 1 đầu việc duy nhất, lấy thông tin và thời hạn MỚI NHẤT.
+2. Loại bỏ các đầu việc cũ đã được các giai đoạn sau xác nhận hoàn thành xong; ưu tiên các đầu việc CÒN TỒN ĐỌNG, SẮP ĐẾN HẠN, hoặc MỚI PHÁT SINH.
+3. Sắp xếp theo mức độ ưu tiên: P1_KHAN (khẩn cấp/đường găng/sự cố/họp sắp tới) -> P2_QUAN_TRONG -> P3_THEO_DOI.
+4. Trả về JSON THUẦN TÚY (tối đa 25 đầu việc quan trọng nhất):
+{{
+  "thread_summary": "Bản tóm tắt điều hành 3-4 câu bao quát toàn bộ {raw_count} tin nhắn (việc đã chốt, điểm nghẽn nổi bật, ưu tiên hiện tại)",
+  "items": [
+    {{
+      "title": "Tên công việc ngắn gọn, rõ hành động (dưới 75 ký tự)",
+      "category": "HOP | NGHIEM_THU | HO_SO | GIAO_VIEC | VAT_TU | TAI_CHINH | SU_CO | TIEN_DO",
+      "priority": "P1_KHAN | P2_QUAN_TRONG | P3_THEO_DOI",
+      "project_list": "VST | S.I.S HCM | THHP | Việc cần làm của tôi",
+      "assignee": "Người/bộ phận phụ trách",
+      "due_date": "Thời hạn cụ thể",
+      "due_iso": "YYYY-MM-DD",
+      "location": "Khu vực/hạng mục",
+      "doc_codes": ["Mã hồ sơ"],
+      "notes": "Diễn biến tổng hợp & hành động cần triển khai"
+    }}
+  ]
+}}"""
+
+                reduced = _call_gemini_json(reduce_prompt, timeout=30, max_tokens=4096)
+                if reduced and isinstance(reduced.get("items"), list):
+                    norm_items = _normalize_ai_plan_items(
+                        reduced["items"], group_name, project_hint, raw_count, max_items=25
+                    )
+                    return {
+                        "ok": True,
+                        "group": group_name,
+                        "engine": f"gemini-map-reduce ({total_chunks} lô)",
+                        "raw_messages": raw_count,
+                        "scanned_messages": len(clean_msgs),
+                        "chunks_processed": total_chunks,
+                        "thread_summary": str(reduced.get("thread_summary") or " ".join(ordered_summaries[-2:])),
+                        "items": norm_items
+                    }
+
+                # Nếu Reduce timeout, vẫn trả về bản gộp trực tiếp từ các lô Map!
+                norm_fallback = _normalize_ai_plan_items(
+                    candidate_items, group_name, project_hint, raw_count, max_items=25
+                )
+                return {
+                    "ok": True,
+                    "group": group_name,
+                    "engine": f"gemini-map-only ({total_chunks} lô)",
+                    "raw_messages": raw_count,
+                    "scanned_messages": len(clean_msgs),
+                    "chunks_processed": total_chunks,
+                    "thread_summary": " | ".join(ordered_summaries[-3:]),
+                    "items": norm_fallback
+                }
 
     # Fallback Rule Engine (siêu nhanh, hoạt động cả khi offline)
     rule_items: List[Dict[str, Any]] = []
@@ -858,20 +1063,22 @@ Chỉ tối đa 8 đầu việc quan trọng nhất. Nếu hoàn toàn không c�
         if res.get("is_work_related") and res["fingerprint"] not in seen_fp:
             seen_fp.add(res["fingerprint"])
             rule_items.append(res)
-        if len(rule_items) >= 8:
+        if len(rule_items) >= 20:
             break
 
     rule_items.reverse()
     summary_txt = (
-        f"Đã phát hiện {len(rule_items)} đầu việc công trường từ {len(clean_msgs)} tin nhắn trong nhóm {group_name}."
+        f"Đã quét {raw_count} tin nhắn ({len(clean_msgs)} tin có nội dung), phát hiện {len(rule_items)} đầu việc trong nhóm {group_name}."
         if rule_items else
-        f"Đã quét {len(clean_msgs)} tin nhắn trong nhóm {group_name}, chưa thấy đầu việc mới cần lên kế hoạch."
+        f"Đã quét {raw_count} tin nhắn trong nhóm {group_name}, chưa thấy đầu việc mới cần lên kế hoạch."
     )
     return {
         "ok": True,
         "group": group_name,
         "engine": "rule-engine",
+        "raw_messages": raw_count,
         "scanned_messages": len(clean_msgs),
+        "chunks_processed": 1,
         "thread_summary": summary_txt,
         "items": rule_items
     }
