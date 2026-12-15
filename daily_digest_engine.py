@@ -60,8 +60,9 @@ except ImportError:
 
 
 def generate_daily_digest(target_date: Optional[datetime.date] = None) -> Dict[str, Any]:
-    """Tổng hợp dữ liệu toàn diện cho Báo cáo Tiêu điểm 17h30."""
-    now = datetime.datetime.now()
+    """Tổng hợp dữ liệu toàn diện cho Báo cáo Tiêu điểm 17h30 (chuẩn múi giờ VN UTC+7)."""
+    vn_tz = datetime.timezone(datetime.timedelta(hours=7))
+    now = datetime.datetime.now(vn_tz).replace(tzinfo=None)
     if target_date is None:
         target_date = now.date()
 

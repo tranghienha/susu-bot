@@ -35,6 +35,12 @@ except ImportError:
 
 CURRENT_DIR = Path(__file__).resolve().parent
 _IO_LOCK = threading.Lock()
+VN_TZ = datetime.timezone(datetime.timedelta(hours=7))
+
+
+def now_vn() -> datetime.datetime:
+    """Trả về thời gian hiện tại theo múi giờ Việt Nam (UTC+7), bỏ tzinfo để tương thích nhất quán."""
+    return datetime.datetime.now(VN_TZ).replace(tzinfo=None)
 
 # Default Google Sheets Webhook đã cấu hình trong user_personal_notes.json (dùng làm fallback trên Cloud)
 DEFAULT_GSHEET_WEBHOOK = os.environ.get(
@@ -258,11 +264,11 @@ def extract_doc_codes(text: str) -> List[str]:
 
 def extract_deadline(text: str, now: Optional[datetime.datetime] = None) -> Tuple[str, str, bool]:
     """
-    Trích xuất thời hạn chuẩn hóa từ văn bản tiếng Việt.
+    Trích xuất thời hạn chuẩn hóa từ văn bản tiếng Việt (hỗ trợ cả có dấu, không dấu và xuyên năm mới).
     Trả về: (due_display, due_iso_date, has_explicit_time)
     """
     if now is None:
-        now = datetime.datetime.now()
+        now = now_vn()
     if not text:
         return ("Trong tuần", "", False)
 
@@ -270,17 +276,17 @@ def extract_deadline(text: str, now: Optional[datetime.datetime] = None) -> Tupl
 
     # 1. Tìm giờ cụ thể (14h, 14h30, 14:30, 8 giờ 30...)
     hour_str = ""
-    m_hour = re.search(r"\b(\d{1,2})\s*(?:h|:|\s*giờ)\s*(\d{2})?\b", t_low)
+    m_hour = re.search(r"\b(\d{1,2})\s*(?:h|:|\s*giờ|\s*gio)\s*(\d{2})?\b", t_low)
     if m_hour:
         hh = int(m_hour.group(1))
         mm = m_hour.group(2) or "00"
         if 0 <= hh <= 23:
             hour_str = f"{hh:02d}h{mm}"
 
-    # 2. Tìm ngày cụ thể dd/mm hoặc dd/mm/yyyy hoặc dd-mm
+    # 2. Tìm ngày cụ thể dd/mm hoặc dd/mm/yyyy hoặc dd-mm (tự xử lý xuyên năm mới)
     target_date: Optional[datetime.date] = None
     explicit_date_str = ""
-    m_date = re.search(r"(?:ngày|trước|hạn)?\s*\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\b", t_low)
+    m_date = re.search(r"(?:ngày|ngay|trước|truoc|hạn|han)?\s*\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\b", t_low)
     if m_date:
         dd = int(m_date.group(1))
         mo = int(m_date.group(2))
@@ -290,43 +296,46 @@ def extract_deadline(text: str, now: Optional[datetime.datetime] = None) -> Tupl
             yy += 2000
         if 1 <= dd <= 31 and 1 <= mo <= 12:
             try:
-                target_date = datetime.date(yy, mo, dd)
+                cand_date = datetime.date(yy, mo, dd)
+                if not yy_raw and (now.date() - cand_date).days > 60:
+                    cand_date = datetime.date(yy + 1, mo, dd)
+                target_date = cand_date
                 explicit_date_str = target_date.strftime("%d/%m/%Y")
             except ValueError:
                 target_date = None
 
-    # 3. Tìm ngày tương đối (hôm nay, chiều nay, sáng mai, ngày mai, ngày kia, thứ 2..CN)
+    # 3. Tìm ngày tương đối (cả có dấu và không dấu)
     rel_label = ""
     if target_date is None:
-        if any(k in t_low for k in ("chiều nay", "tối nay", "sáng nay", "hôm nay", "trong ngày", "cuối ngày")):
+        if any(k in t_low for k in ("chiều nay", "chieu nay", "tối nay", "toi nay", "sáng nay", "sang nay", "hôm nay", "hom nay", "trong ngày", "trong ngay", "cuối ngày", "cuoi ngay")):
             target_date = now.date()
-            if "sáng nay" in t_low:
+            if "sáng nay" in t_low or "sang nay" in t_low:
                 rel_label = "Sáng nay"
-            elif "chiều nay" in t_low:
+            elif "chiều nay" in t_low or "chieu nay" in t_low:
                 rel_label = "Chiều nay"
-            elif "tối nay" in t_low:
+            elif "tối nay" in t_low or "toi nay" in t_low:
                 rel_label = "Tối nay"
             else:
                 rel_label = "Hôm nay"
-        elif any(k in t_low for k in ("sáng mai", "chiều mai", "tối mai", "ngày mai", "mai ")):
+        elif any(k in t_low for k in ("sáng mai", "sang mai", "chiều mai", "chieu mai", "tối mai", "toi mai", "ngày mai", "ngay mai")) or re.search(r"\bmai\b", t_low):
             target_date = now.date() + datetime.timedelta(days=1)
-            if "sáng mai" in t_low:
+            if "sáng mai" in t_low or "sang mai" in t_low:
                 rel_label = "Sáng mai"
-            elif "chiều mai" in t_low:
+            elif "chiều mai" in t_low or "chieu mai" in t_low:
                 rel_label = "Chiều mai"
             else:
                 rel_label = "Ngày mai"
-        elif any(k in t_low for k in ("ngày kia", "mốt")):
+        elif any(k in t_low for k in ("ngày kia", "ngay kia", "ngày mốt", "ngay mot")):
             target_date = now.date() + datetime.timedelta(days=2)
             rel_label = "Ngày kia"
         else:
             weekday_map = [
-                (["thứ hai", "thứ 2", "t2"], 0, "Thứ 2"),
-                (["thứ ba", "thứ 3", "t3"], 1, "Thứ 3"),
-                (["thứ tư", "thứ 4", "t4"], 2, "Thứ 4"),
-                (["thứ năm", "thứ 5", "t5"], 3, "Thứ 5"),
-                (["thứ sáu", "thứ 6", "t6"], 4, "Thứ 6"),
-                (["thứ bảy", "thứ 7", "t7"], 5, "Thứ 7"),
+                (["thứ hai", "thu hai", "thứ 2", "thu 2", "t2"], 0, "Thứ 2"),
+                (["thứ ba", "thu ba", "thứ 3", "thu 3", "t3"], 1, "Thứ 3"),
+                (["thứ tư", "thu tu", "thứ 4", "thu 4", "t4"], 2, "Thứ 4"),
+                (["thứ năm", "thu nam", "thứ 5", "thu 5", "t5"], 3, "Thứ 5"),
+                (["thứ sáu", "thu sau", "thứ 6", "thu 6", "t6"], 4, "Thứ 6"),
+                (["thứ bảy", "thu bay", "thứ 7", "thu 7", "t7"], 5, "Thứ 7"),
                 (["chủ nhật", "chu nhat"], 6, "Chủ Nhật"),
             ]
             for kws, wd_idx, wd_label in weekday_map:
@@ -337,11 +346,11 @@ def extract_deadline(text: str, now: Optional[datetime.datetime] = None) -> Tupl
                     target_date = now.date() + datetime.timedelta(days=days_ahead)
                     rel_label = wd_label
                     break
-            if target_date is None and any(k in t_low for k in ("tuần này", "cuối tuần")):
+            if target_date is None and any(k in t_low for k in ("tuần này", "tuan nay", "cuối tuần", "cuoi tuan")):
                 days_to_sat = (5 - now.weekday()) % 7
                 target_date = now.date() + datetime.timedelta(days=days_to_sat)
                 rel_label = "Cuối tuần này"
-            elif target_date is None and any(k in t_low for k in ("tuần sau", "tuần tới")):
+            elif target_date is None and any(k in t_low for k in ("tuần sau", "tuan sau", "tuần tới", "tuan toi")):
                 target_date = now.date() + datetime.timedelta(days=7)
                 rel_label = "Tuần tới"
 
@@ -610,7 +619,7 @@ def analyze_work_message(
     fp_raw = f"{group_name.lower()}|{primary_cat}|{clean_title[:45].lower()}|{due_iso}"
     fingerprint = hashlib.md5(fp_raw.encode("utf-8")).hexdigest()[:12]
 
-    now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+    now_str = now_vn().strftime("%d/%m/%Y %H:%M")
     steps = _suggest_steps_by_category(primary_cat, doc_codes)
 
     return {
@@ -725,7 +734,7 @@ def analyze_conversation_thread(
     Ưu tiên AI Gemini 3.1 Flash Lite để gom nhiều tin nhắn trao đổi qua lại thành đầu việc gọn gàng;
     tự động fallback sang Rule Engine nếu offline/timeout.
     """
-    now = datetime.datetime.now()
+    now = now_vn()
     today_str = now.strftime("%d/%m/%Y (%A)")
     clean_msgs = []
     for m in (messages or [])[-40:]:
@@ -902,7 +911,7 @@ def sync_tasks_to_gsheet_async(tasks: List[Dict[str, Any]], webhook_url: str = "
     def _worker():
         payload = {
             "action": "sync_tasks",
-            "timestamp": datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+            "timestamp": now_vn().strftime("%d/%m/%Y %H:%M:%S"),
             "tasks": tasks
         }
         try:
@@ -924,6 +933,76 @@ def sync_tasks_to_gsheet_async(tasks: List[Dict[str, Any]], webhook_url: str = "
             print(f"[WorkPlanner] WARN đồng bộ Google Sheets: {ex}")
 
     threading.Thread(target=_worker, daemon=True).start()
+
+
+def pull_tasks_from_gsheet_merge(webhook_url: str = "") -> Dict[str, Any]:
+    """Kéo toàn bộ tasks từ Google Sheets Webhook và gộp thông minh vào user_personal_notes.json (chống mất dữ liệu trên Render Cloud)."""
+    notes_path = get_notes_file()
+    notes_data = _load_json_safe(notes_path, {
+        "lists": ["VST", "Việc cần làm của tôi", "S.I.S HCM", "Tết 2027"],
+        "current_list": "VST",
+        "tasks": [],
+        "gsheet_config": {"webhook_url": DEFAULT_GSHEET_WEBHOOK, "auto_sync": True},
+        "scratchpad": "",
+        "history": []
+    })
+    url = (webhook_url or notes_data.get("gsheet_config", {}).get("webhook_url") or DEFAULT_GSHEET_WEBHOOK).strip()
+    if not url or not url.startswith("http"):
+        return {"ok": False, "added": 0, "reason": "no_url"}
+
+    get_url = f"{url}?action=get_tasks" if "?" not in url else f"{url}&action=get_tasks"
+    try:
+        if requests is not None:
+            resp = requests.get(get_url, timeout=18)
+            if resp.status_code != 200:
+                return {"ok": False, "added": 0, "reason": f"HTTP {resp.status_code}"}
+            raw = resp.json()
+        else:
+            req = urllib.request.Request(get_url, headers={"User-Agent": "SuSu-WorkPlanner/2.0"})
+            with urllib.request.urlopen(req, timeout=18) as r:
+                raw = json.loads(r.read().decode("utf-8", errors="replace"))
+
+        remote_tasks = raw.get("tasks", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        added = 0
+        with _IO_LOCK:
+            notes_data = _load_json_safe(notes_path, notes_data)
+            local_tasks = notes_data.setdefault("tasks", [])
+            existing_ids = {str(t.get("id", "")) for t in local_tasks if t.get("id")}
+            existing_titles = {str(t.get("title", "")).strip().lower() for t in local_tasks if t.get("title")}
+
+            for rt in remote_tasks:
+                if not isinstance(rt, dict):
+                    continue
+                rid = str(rt.get("id") or "")
+                rtitle = str(rt.get("title") or "").strip()
+                if not rtitle:
+                    continue
+                if (rid and rid in existing_ids) or (rtitle.lower() in existing_titles):
+                    continue
+                proj = rt.get("list") or "VST"
+                if proj not in notes_data.setdefault("lists", ["VST"]):
+                    notes_data["lists"].append(proj)
+                local_tasks.append({
+                    "id": rid or f"tsk_gs_{int(time.time())}_{added}",
+                    "list": proj,
+                    "title": rtitle,
+                    "details": str(rt.get("details") or ""),
+                    "due_date": str(rt.get("due_date") or ""),
+                    "starred": bool(rt.get("starred")),
+                    "completed": bool(rt.get("completed")),
+                    "created_at": str(rt.get("created_at") or ""),
+                    "completed_at": str(rt.get("completed_at") or ""),
+                    "source": rt.get("source") or "GoogleSheet"
+                })
+                existing_ids.add(rid)
+                existing_titles.add(rtitle.lower())
+                added += 1
+
+            if added > 0:
+                _save_json_safe(notes_path, notes_data)
+        return {"ok": True, "added": added, "remote_total": len(remote_tasks)}
+    except Exception as ex:
+        return {"ok": False, "added": 0, "error": str(ex)}
 
 
 def add_to_zalo_inbox(plan_item: Dict[str, Any], status: str = "inbox") -> Dict[str, Any]:
@@ -949,11 +1028,11 @@ def add_to_zalo_inbox(plan_item: Dict[str, Any], status: str = "inbox") -> Dict[
         entry["id"] = entry.get("id") or f"zplan_{int(time.time())}_{fp[:4]}"
         entry["fingerprint"] = fp
         entry["status"] = status
-        entry["created_at"] = entry.get("detected_at") or datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+        entry["created_at"] = entry.get("detected_at") or now_vn().strftime("%d/%m/%Y %H:%M")
 
         inbox.insert(0, entry)
         store["inbox"] = inbox[:120]
-        store["updated_at"] = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        store["updated_at"] = now_vn().strftime("%d/%m/%Y %H:%M:%S")
         _save_json_safe(pfile, store)
         return {"item": entry, "duplicate": False}
 
@@ -996,7 +1075,7 @@ def save_plan_to_tasks(plan_item: Dict[str, Any], sync_gsheet: bool = True) -> D
             ):
                 return {"saved": True, "duplicate": True, "task": ex}
 
-        now_dt = datetime.datetime.now()
+        now_dt = now_vn()
         now_str = now_dt.strftime("%d/%m/%Y %H:%M")
         steps = plan_item.get("suggested_steps") or []
         steps_txt = "\n".join(f"  - {s}" for s in steps[:3])
@@ -1129,7 +1208,7 @@ def toggle_task_completed(task_id: str) -> Dict[str, Any]:
         tasks = notes_data.get("tasks", [])
         for t in tasks:
             if t.get("id") == task_id:
-                now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+                now_str = now_vn().strftime("%d/%m/%Y %H:%M")
                 t["completed"] = not bool(t.get("completed"))
                 t["completed_at"] = now_str if t["completed"] else ""
                 _save_json_safe(notes_path, notes_data)
@@ -1169,7 +1248,7 @@ def get_plans_snapshot(list_filter: str = "") -> Dict[str, Any]:
         },
         "inbox": inbox_pending[:30],
         "tasks": (open_tasks + done_tasks[:10])[:50],
-        "updated_at": datetime.datetime.now().strftime("%H:%M %d/%m/%Y")
+        "updated_at": now_vn().strftime("%H:%M %d/%m/%Y")
     }
 
 
@@ -1179,7 +1258,7 @@ def format_daily_work_plan_markdown(list_filter: str = "") -> str:
     open_tasks = [t for t in snap["tasks"] if not t.get("completed")]
     p1 = [t for t in open_tasks if t.get("priority") == "P1_KHAN" or t.get("starred")]
     p2 = [t for t in open_tasks if t not in p1]
-    now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+    now_str = now_vn().strftime("%d/%m/%Y %H:%M")
 
     lines = [
         f"📋 *KẾ HOẠCH CÔNG VIỆC SU SU — {now_str}*",

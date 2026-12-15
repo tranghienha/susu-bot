@@ -201,6 +201,19 @@ def on_startup():
     t_digest = threading.Thread(target=_daily_digest_scheduler_worker, daemon=True)
     t_digest.start()
 
+    # Kéo gộp dữ liệu kế hoạch từ Google Sheets khi Cloud khởi động (chống mất task do ephemeral disk)
+    def _pull_gsheet_on_startup():
+        import time
+        time.sleep(5)
+        try:
+            wp = _import_work_planner()
+            res = wp.pull_tasks_from_gsheet_merge()
+            print(f"[Startup GSheet Merge] {res}", flush=True)
+        except Exception as ex_gs:
+            print(f"[Startup GSheet Merge Error] {ex_gs}", flush=True)
+
+    threading.Thread(target=_pull_gsheet_on_startup, daemon=True).start()
+
 
 @app.get("/")
 @app.get("/health")
